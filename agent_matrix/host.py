@@ -29,7 +29,7 @@ class HostRoom:
 
 
 class SessionHost(Protocol):
-    async def start(self, room: str, repo: str, harness: str) -> None: ...
+    async def start(self, room: str, repo: str, harness: str, issue: int | None) -> None: ...
 
     async def stop(self, room: str) -> None: ...
 
@@ -79,8 +79,13 @@ class RoomSessionHost:
             raise HostError(err.strip() or out.strip() or f"room-session {args[0]}: exit {code}")
         return out
 
-    async def start(self, room: str, repo: str, harness: str) -> None:
-        await self._call("start", room, "--repo", repo, "--harness", harness, timeout=START_TIMEOUT)
+    async def start(self, room: str, repo: str, harness: str, issue: int | None) -> None:
+        # The issue reaches the session's prompt (homelab's room-entry), so a room made for one
+        # knows what it is for.
+        extra = ("--issue", str(issue)) if issue is not None else ()
+        await self._call(
+            "start", room, "--repo", repo, "--harness", harness, *extra, timeout=START_TIMEOUT
+        )
 
     async def stop(self, room: str) -> None:
         await self._call("stop", room, timeout=60)

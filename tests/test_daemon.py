@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from agent_matrix.daemon import LOBBY, Daemon
-from agent_matrix.host import HostError, HostRoom
+from agent_matrix.host import HostError, HostRoom, RoomSessionHost
 from agent_matrix.protocol import (
     ENV_ROOM,
     ENV_SOCKET,
@@ -42,8 +42,8 @@ class FakeHost:
     fail_start: str | None = None
     screens: list[str] = field(default_factory=list[str])
 
-    async def start(self, room: str, repo: str, harness: str) -> None:
-        self.calls.append(("start", room, repo, harness))
+    async def start(self, room: str, repo: str, harness: str, issue: int | None) -> None:
+        self.calls.append(("start", room, repo, harness, "" if issue is None else str(issue)))
         if self.fail_start:
             raise HostError(self.fail_start)
         self.running[room] = True
@@ -185,7 +185,7 @@ async def rig(short_dir: Path, clock: Clock) -> AsyncIterator[Rig]:
 async def test_new_makes_room_token_and_session(rig: Rig) -> None:
     await rig.new()
     assert rig.chat.made == [ROOM]
-    assert ("start", ROOM, "sometimeskind/homelab", "claude") in rig.host.calls
+    assert ("start", ROOM, "sometimeskind/homelab", "claude", "12") in rig.host.calls
     assert rig.daemon.rooms[ROOM].state == "running"
     token = rig.store.room_dir(ROOM) / "token"
     assert stat.S_IMODE(token.stat().st_mode) == 0o600
@@ -206,6 +206,32 @@ async def test_new_without_issue_numbers_rooms(rig: Rig) -> None:
     await rig.new("new factory")
     await rig.new("new factory")
     assert rig.chat.made == ["factory-1", "factory-2"]
+    assert ("start", "factory-1", "sometimeskind/factory", "claude", "") in rig.host.calls
+
+
+@pytest.mark.parametrize(
+    ("issue", "tail"),
+    [(12, ["--issue", "12"]), (None, [])],
+)
+async def test_room_session_host_passes_the_issue(
+    tmp_path: Path, issue: int | None, tail: list[str]
+) -> None:
+    argv = tmp_path / "argv"
+    fake = tmp_path / "room-session"
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {argv}\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    await RoomSessionHost(command=str(fake)).start(
+        "homelab-12", "sometimeskind/homelab", "claude", issue
+    )
+    assert argv.read_text().splitlines() == [
+        "start",
+        "homelab-12",
+        "--repo",
+        "sometimeskind/homelab",
+        "--harness",
+        "claude",
+        *tail,
+    ]
 
 
 async def test_live_limit_and_memory_floor(rig: Rig) -> None:

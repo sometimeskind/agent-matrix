@@ -379,7 +379,8 @@ class Daemon:
     async def _start_session(self, room: Room) -> None:
         room.state = "starting"
         try:
-            await self.host.start(room.name, room.record.repo, room.record.harness)
+            r = room.record
+            await self.host.start(room.name, r.repo, r.harness, r.issue)
         except HostError as e:
             room.state = "stopped"
             await self._notice(room.name, f"The session didn't start: {e}")
