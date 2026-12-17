@@ -1,0 +1,181 @@
+"""The fixed grammar the daemon takes, in the lobby and in a room. Text that doesn't parse is
+never passed to a shell or a model by the lobby; in a room, it is the operator's message to
+the session.
+
+Lobby:
+    new <repo> [issue] [harness]    make a room and start its session
+    list                            the rooms and their state
+    stop <room>                     stop a room's session
+
+Room:
+    !status                         what the daemon knows of the session
+    !stop                           stop the session; the room stays for a resume
+    resume                          start a stopped session again
+    yes <id> / no <id> [reason]     settle an approval, a question's skip or a plan
+    <number>...                     answer the open question (one number per question)
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+OWNER = "sometimeskind"
+HARNESSES = ("claude", "agy")
+DEFAULT_HARNESS = "claude"
+
+LOBBY_HELP = (
+    "The lobby takes:\n"
+    "- `new <repo> [issue] [harness]`: a room and its session (repo `homelab` or `owner/name`, "
+    "harness `claude`)\n"
+    "- `list`: the rooms\n"
+    "- `stop <room>`: stop a room's session"
+)
+
+ROOM_HELP = (
+    "In a room: `!status`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]`, and a question's "
+    "number. Anything else goes to the session."
+)
+
+# room-session's rule for a room name (ucore/rooms/room-session.py in homelab).
+ROOM_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")
+MAX_ROOM = 40
+_REPO_RE = re.compile(r"^(?:([A-Za-z0-9_.-]+)/)?([A-Za-z0-9_.-]+)$")
+_ISSUE_RE = re.compile(r"^#?(\d{1,7})$")
+# Claude Code's permission request IDs are five lowercase letters; the daemon's own are too.
+ID_RE = re.compile(r"^[a-z]{5}$")
+
+
+class GrammarError(Exception):
+    """Text that looks like a command but isn't a valid one: the message says why."""
+
+
+@dataclass(frozen=True)
+class New:
+    repo: str
+    issue: int | None
+    harness: str
+
+
+@dataclass(frozen=True)
+class List:
+    pass
+
+
+@dataclass(frozen=True)
+class Stop:
+    room: str
+
+
+LobbyCommand = New | List | Stop
+
+
+def parse_lobby(text: str) -> LobbyCommand:
+    words = text.split()
+    if not words:
+        raise GrammarError(LOBBY_HELP)
+    verb, args = words[0].lower(), words[1:]
+    if verb == "list" and not args:
+        return List()
+    if verb == "stop" and len(args) == 1:
+        if not ROOM_RE.match(args[0]):
+            raise GrammarError(f"`{args[0]}` is not a room name.")
+        return Stop(args[0])
+    if verb == "new" and 1 <= len(args) <= 3:
+        return _parse_new(args)
+    raise GrammarError(LOBBY_HELP)
+
+
+def _parse_new(args: list[str]) -> New:
+    m = _REPO_RE.match(args[0])
+    if not m:
+        raise GrammarError(f"`{args[0]}` is not a repo: `name` or `owner/name`.")
+    owner, name = m.group(1) or OWNER, m.group(2)
+    issue: int | None = None
+    harness: str | None = None
+    for word in args[1:]:
+        im = _ISSUE_RE.match(word)
+        if im and issue is None and harness is None:
+            issue = int(im.group(1))
+        elif word.lower() in HARNESSES and harness is None:
+            harness = word.lower()
+        else:
+            raise GrammarError(f"`{word}` is neither an issue number nor a harness.")
+    return New(repo=f"{owner}/{name}", issue=issue, harness=harness or DEFAULT_HARNESS)
+
+
+def room_base(repo: str) -> str:
+    """The repo's part of a room name: its name, lowercased, other characters made dashes."""
+    name = repo.rsplit("/", 1)[-1].lower()
+    base = re.sub(r"[^a-z0-9]+", "-", name).strip("-")
+    return base or "room"
+
+
+def room_name(repo: str, suffix: str) -> str:
+    """`<repo name>-<suffix>`, cut so it fits room-session's 40 characters."""
+    base = room_base(repo)[: MAX_ROOM - len(suffix) - 1].rstrip("-") or "room"
+    name = f"{base}-{suffix}"
+    if not ROOM_RE.match(name):
+        raise GrammarError(f"no room name can be made from `{repo}`.")
+    return name
+
+
+@dataclass(frozen=True)
+class Status:
+    pass
+
+
+@dataclass(frozen=True)
+class StopRoom:
+    pass
+
+
+@dataclass(frozen=True)
+class Resume:
+    pass
+
+
+@dataclass(frozen=True)
+class Settle:
+    id: str
+    allow: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Numbers:
+    """One word per question; a word is one number, or several joined by commas."""
+
+    choices: tuple[tuple[int, ...], ...]
+
+
+@dataclass(frozen=True)
+class Text:
+    text: str
+
+
+RoomCommand = Status | StopRoom | Resume | Settle | Numbers | Text
+
+_NUMBERS_RE = re.compile(r"^\d{1,2}(,\d{1,2})*$")
+
+
+def parse_room(text: str) -> RoomCommand:
+    stripped = text.strip()
+    lowered = stripped.lower()
+    if lowered == "!status":
+        return Status()
+    if lowered == "!stop":
+        return StopRoom()
+    if lowered == "resume":
+        return Resume()
+    words = stripped.split(maxsplit=2)
+    if len(words) >= 2 and words[0].lower() in ("yes", "no") and ID_RE.match(words[1].lower()):
+        allow = words[0].lower() == "yes"
+        reason = words[2].strip() if len(words) == 3 and not allow else ""
+        if allow and len(words) == 3:
+            return Text(text)
+        return Settle(id=words[1].lower(), allow=allow, reason=reason)
+    parts = stripped.split()
+    if parts and all(_NUMBERS_RE.match(p) for p in parts):
+        return Numbers(tuple(tuple(int(n) for n in p.split(",")) for p in parts))
+    return Text(text)

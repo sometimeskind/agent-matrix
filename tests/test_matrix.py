@@ -1,0 +1,327 @@
+"""The Matrix side against a fake homeserver (httpx2.MockTransport), and the daemon end to end
+through it."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import pytest
+
+from agent_matrix.daemon import LOBBY, Daemon
+from agent_matrix.matrix import MatrixChat, MatrixConfig, MatrixError, reaction_verdict, render
+from agent_matrix.store import RoomRecord, Store
+from tests.conftest import Clock
+from tests.test_daemon import FakeHost
+
+BOT = "@pilot:example.org"
+OPERATOR = "@tom:example.org"
+TOKEN = "as-secret"
+
+
+@dataclass
+class Request:
+    method: str
+    path: str
+    params: dict[str, str]
+    body: dict[str, Any]
+
+
+@dataclass
+class FakeMatrix:
+    requests: list[Request] = field(default_factory=list[Request])
+    syncs: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    fail: list[int | str] = field(default_factory=list[int | str])
+    rooms: int = 0
+    events: dict[str, str] = field(default_factory=dict[str, str])  # txn -> event id
+
+    def sent(self, kind: str = "send") -> list[Request]:
+        return [r for r in self.requests if f"/{kind}/" in r.path]
+
+    def messages(self) -> list[dict[str, Any]]:
+        seen: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for r in self.sent():
+            if r.path not in seen:
+                seen.add(r.path)
+                out.append({"room": r.path.split("/")[2], **r.body})
+        return out
+
+    async def handle(self, request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["authorization"] == f"Bearer {TOKEN}"
+        params = dict(request.url.params)
+        assert params.get("user_id") == BOT
+        path = request.url.path.removeprefix("/_matrix/client/v3")
+        body: dict[str, Any] = json.loads(request.content) if request.content else {}
+        self.requests.append(Request(request.method, path, params, body))
+        if self.fail:
+            problem = self.fail.pop(0)
+            if problem == "network":
+                raise httpx2.ConnectError("down", request=request)
+            if problem == 429:
+                return httpx2.Response(
+                    429, json={"errcode": "M_LIMIT_EXCEEDED", "retry_after_ms": 10}
+                )
+            assert isinstance(problem, int)
+            return httpx2.Response(problem, json={"errcode": "M_UNKNOWN", "error": "no"})
+        if path == "/createRoom":
+            self.rooms += 1
+            return httpx2.Response(200, json={"room_id": f"!r{self.rooms}:example.org"})
+        if "/send/" in path:
+            txn = path.rsplit("/", 1)[1]
+            event = self.events.setdefault(txn, f"$e{len(self.events)}")
+            return httpx2.Response(200, json={"event_id": event})
+        if path == "/sync":
+            if "since" not in params:
+                return httpx2.Response(200, json={"next_batch": "b0"})
+            if self.syncs:
+                return httpx2.Response(200, json=self.syncs.pop(0))
+            await asyncio.sleep(0.05)
+            return httpx2.Response(200, json={"next_batch": params["since"]})
+        return httpx2.Response(200, json={})
+
+
+@dataclass
+class Recorder:
+    calls: list[tuple[Any, ...]] = field(default_factory=list[tuple[Any, ...]])
+    slow_first: bool = False
+
+    async def lobby(self, text: str) -> None:
+        self.calls.append(("lobby", text))
+
+    async def room_message(self, name: str, text: str) -> None:
+        if self.slow_first and not self.calls:
+            await asyncio.sleep(0.1)
+        self.calls.append(("room", name, text))
+
+    async def reaction(self, name: str, message_id: str, allow: bool) -> None:
+        self.calls.append(("reaction", name, message_id, allow))
+
+
+@pytest.fixture
+def server() -> FakeMatrix:
+    return FakeMatrix()
+
+
+@pytest.fixture
+async def chat(short_dir: Path, server: FakeMatrix, clock: Clock) -> AsyncIterator[MatrixChat]:
+    c = make_chat(Store.load(short_dir), server, clock)
+    yield c
+    await c.close()
+
+
+def make_chat(store: Store, server: FakeMatrix, clock: Clock) -> MatrixChat:
+    return MatrixChat(
+        MatrixConfig("https://matrix.example.org", BOT, OPERATOR, TOKEN),
+        store,
+        transport=httpx2.MockTransport(server.handle),
+        retry_base=0.01,
+        retry_max=0.02,
+        give_up_after=1.0,
+        clock=clock,
+    )
+
+
+def event(
+    body: str = "hi",
+    sender: str = OPERATOR,
+    ts: float = 1_000_000.0,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "m.room.message",
+        "sender": sender,
+        "event_id": f"$x{body}",
+        "origin_server_ts": int(ts * 1000),
+        "content": {"msgtype": "m.text", "body": body, **(extra or {})},
+    }
+
+
+def reaction(target: str, key: str) -> dict[str, Any]:
+    return {
+        "type": "m.reaction",
+        "sender": OPERATOR,
+        "origin_server_ts": 1_000_000_000,
+        "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}},
+    }
+
+
+def batch(n: int, rooms: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    joined = {rid: {"timeline": {"events": evs}} for rid, evs in rooms.items()}
+    return {"next_batch": f"b{n}", "rooms": {"join": joined}}
+
+
+# --- rooms ------------------------------------------------------------------------------------
+
+
+async def test_setup_makes_space_and_lobby_once(chat: MatrixChat, server: FakeMatrix) -> None:
+    await chat.setup()
+    space, lobby = [r for r in server.requests if r.path == "/createRoom"]
+    assert space.body["creation_content"] == {"type": "m.space"}
+    assert space.body["invite"] == [OPERATOR]
+    assert lobby.body["initial_state"][0]["type"] == "m.space.parent"
+    child = server.sent("state")[0]
+    assert child.path == "/rooms/!r1:example.org/state/m.space.child/!r2:example.org"
+    assert chat.store.meta == {"space": "!r1:example.org", "lobby": "!r2:example.org"}
+    assert server.messages()[0]["room"] == "!r2:example.org"
+
+    again = make_chat(Store.load(chat.store.root), server, Clock())
+    n = len(server.requests)
+    await again.setup()
+    await again.close()
+    assert len(server.requests) == n
+
+
+async def test_make_room_is_in_the_space(chat: MatrixChat, server: FakeMatrix) -> None:
+    await chat.setup()
+    await chat.make_room(RoomRecord("homelab-12", "sometimeskind/homelab", 12, "claude"))
+    made = [r for r in server.requests if r.path == "/createRoom"][-1]
+    assert made.body["name"] == "homelab-12"
+    assert made.body["topic"] == "Working room for sometimeskind/homelab#12 (claude)"
+    assert made.body["power_level_content_override"]["users"] == {BOT: 100, OPERATOR: 100}
+    assert chat.store.meta["room:homelab-12:matrix"] == "!r3:example.org"
+
+
+# --- sends ------------------------------------------------------------------------------------
+
+
+async def test_say_text_and_notice(chat: MatrixChat, server: FakeMatrix) -> None:
+    await chat.setup()
+    event_id = await chat.say(LOBBY, "Use `list`.\n\n<b>no</b>", notice=False)
+    sent = server.messages()[-1]
+    assert event_id is not None and sent["msgtype"] == "m.text"
+    assert sent["formatted_body"] == "<p>Use <code>list</code>.</p>\n<p>&lt;b&gt;no&lt;/b&gt;</p>"
+    await chat.say(LOBBY, "quiet", notice=True)
+    assert server.messages()[-1]["msgtype"] == "m.notice"
+    with pytest.raises(MatrixError):
+        await chat.say("homelab-99", "nowhere")
+
+
+async def test_send_retries_under_one_transaction(chat: MatrixChat, server: FakeMatrix) -> None:
+    await chat.setup()
+    n = len(server.sent())
+    server.fail = [502, "network", 429]
+    event_id = await chat.say(LOBBY, "hello")
+    attempts = server.sent()[n:]
+    assert len(attempts) == 4 and len({a.path for a in attempts}) == 1
+    assert event_id == server.events[attempts[0].path.rsplit("/", 1)[1]]
+
+
+async def test_client_errors_are_not_retried(chat: MatrixChat, server: FakeMatrix) -> None:
+    await chat.setup()
+    n = len(server.requests)
+    server.fail = [403]
+    with pytest.raises(MatrixError, match="403"):
+        await chat.say(LOBBY, "hello")
+    assert len(server.requests) == n + 1
+
+
+async def test_typing_on_and_off(chat: MatrixChat, server: FakeMatrix) -> None:
+    await chat.setup()
+    await chat.typing(LOBBY, True)
+    await asyncio.sleep(0.05)
+    await chat.typing(LOBBY, False)
+    bodies = [r.body for r in server.sent("typing")]
+    assert bodies == [{"typing": True, "timeout": 30000}, {"typing": False}]
+    assert server.sent("typing")[0].path.endswith(f"/typing/{BOT}")
+
+
+def test_render_and_reaction_keys() -> None:
+    assert "<pre><code>x = 1\n</code></pre>" in render("```\nx = 1\n```")
+    assert reaction_verdict("👍") is True
+    assert reaction_verdict("👍🏽") is True
+    assert reaction_verdict("👎\ufe0f") is False
+    assert reaction_verdict("🎉") is None
+
+
+# --- sync -------------------------------------------------------------------------------------
+
+
+async def synced(chat: MatrixChat, server: FakeMatrix, *batches: dict[str, Any]) -> Recorder:
+    rec = Recorder()
+    await chat.setup()
+    await chat.make_room(RoomRecord("homelab-12", "sometimeskind/homelab", 12, "claude"))
+    await chat.sync_once(rec)  # the first sync acts on nothing
+    server.syncs = list(batches)
+    for _ in batches:
+        await chat.sync_once(rec, timeout_ms=0)
+    await chat.drain()
+    return rec
+
+
+async def test_operator_messages_reach_the_core(chat: MatrixChat, server: FakeMatrix) -> None:
+    lobby, room = "!r2:example.org", "!r3:example.org"
+    rec = await synced(chat, server, batch(1, {
+        lobby: [event("new homelab 12"), event("new homelab 13", sender="@eve:example.org")],
+        room: [event("hello"), reaction("$e5", "👍🏻"), reaction("$e5", "🎉")],
+        "!other:example.org": [event("not ours")],
+    }))  # fmt: skip
+    assert rec.calls == [
+        ("lobby", "new homelab 12"),
+        ("room", "homelab-12", "hello"),
+        ("reaction", "homelab-12", "$e5", True),
+    ]
+    assert chat.store.meta["since"] == "b1"
+    assert Store.load(chat.store.root).meta["since"] == "b1"
+
+
+async def test_what_is_not_passed_on(chat: MatrixChat, server: FakeMatrix, clock: Clock) -> None:
+    room = "!r3:example.org"
+    edit = event("* fixed", extra={"m.relates_to": {"rel_type": "m.replace", "event_id": "$a"}})
+    image = event("cat.png", extra={"msgtype": "m.image"})
+    old = event("from before", ts=clock.now - 3600)
+    reply = event("> <@pilot:example.org> Approval?\n\nyes please",
+                  extra={"m.relates_to": {"m.in_reply_to": {"event_id": "$e1"}}})  # fmt: skip
+    rec = await synced(chat, server, batch(1, {room: [edit, image, old, reply]}))
+    assert rec.calls == [("room", "homelab-12", "yes please")]
+    notices = [m["body"] for m in server.messages() if m["room"] == room]
+    assert notices[0].startswith("Edits aren't passed on")
+    assert notices[1].startswith("Only text")
+    assert notices[2].startswith("A message from 60 min ago")
+
+
+async def test_a_rooms_events_keep_their_order(chat: MatrixChat, server: FakeMatrix) -> None:
+    room = "!r3:example.org"
+    rec = Recorder(slow_first=True)
+    await chat.setup()
+    await chat.make_room(RoomRecord("homelab-12", "sometimeskind/homelab", 12, "claude"))
+    await chat.sync_once(rec)
+    server.syncs = [batch(1, {room: [event("one")]}), batch(2, {room: [event("two")]})]
+    await chat.sync_once(rec, timeout_ms=0)
+    await chat.sync_once(rec, timeout_ms=0)
+    await chat.drain()
+    assert [c[2] for c in rec.calls] == ["one", "two"]
+
+
+# --- end to end -------------------------------------------------------------------------------
+
+
+async def test_new_from_the_lobby_end_to_end(
+    chat: MatrixChat, server: FakeMatrix, clock: Clock
+) -> None:
+    host = FakeHost()
+    daemon = Daemon(chat.store, host, chat, clock=clock)
+    await chat.setup()
+    await daemon.start()
+    try:
+        await chat.sync_once(daemon)
+        server.syncs = [batch(1, {"!r2:example.org": [event("new homelab 12")]})]
+        await chat.sync_once(daemon, timeout_ms=0)
+        await chat.drain()
+        for _ in range(100):
+            if any(m["body"] == "The session is ready." for m in server.messages()):
+                break
+            await asyncio.sleep(0.01)
+        assert ("start", "homelab-12", "sometimeskind/homelab", "claude") in host.calls
+        room_id = chat.store.meta["room:homelab-12:matrix"]
+        bodies = [(m["room"], m["msgtype"], m["body"]) for m in server.messages()]
+        made = "Made `homelab-12` for sometimeskind/homelab#12; its session is starting."
+        assert ("!r2:example.org", "m.notice", made) in bodies
+        assert (room_id, "m.notice", "The session is ready.") in bodies
+    finally:
+        await daemon.close()

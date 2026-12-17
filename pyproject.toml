@@ -13,6 +13,9 @@ dependencies = [
     "mcp==2.3.0",
     "anyio>=4.16.0,<5",
     "pydantic>=2.14.4,<3",
+    # The daemon's Matrix client and the Markdown it renders for Matrix clients.
+    "httpx2>=2.18.1,<3",
+    "markdown-it-py>=4.4.0,<5",
 ]
 
 [project.scripts]
@@ -20,6 +23,7 @@ agent-matrix-channel = "agent_matrix.channel:main"
 agent-matrix-hook = "agent_matrix.hook:main"
 agent-matrix-stub = "agent_matrix.stub:main"
 agent-matrix-config = "agent_matrix.config:main"
+agent-matrix-daemon = "agent_matrix.run:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
