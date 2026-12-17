@@ -176,7 +176,10 @@ class MatrixChat:
     # --- rooms ------------------------------------------------------------------------------
 
     def _power(self) -> dict[str, Any]:
-        return {"users": {self.config.user_id: 100, self.config.operator: 100}}
+        # The operator only. The bot is the rooms' creator, which outranks everyone: in room
+        # version 12, Synapse's default, a creator is refused in `users` ("Creator user ... must
+        # not appear in content.users"), and in older versions the preset gives it 100 already.
+        return {"users": {self.config.operator: 100}}
 
     async def setup(self) -> None:
         """Make the Space and the lobby the first time; after that, find them in the store."""
