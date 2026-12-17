@@ -323,7 +323,7 @@ async def test_new_from_the_lobby_end_to_end(
             if any(m["body"] == "The session is ready." for m in server.messages()):
                 break
             await asyncio.sleep(0.01)
-        assert ("start", "homelab-12", "sometimeskind/homelab", "claude") in host.calls
+        assert ("start", "homelab-12", "sometimeskind/homelab", "claude", "12") in host.calls
         room_id = chat.store.meta["room:homelab-12:matrix"]
         bodies = [(m["room"], m["msgtype"], m["body"]) for m in server.messages()]
         made = "Made `homelab-12` for sometimeskind/homelab#12; its session is starting."
