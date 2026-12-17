@@ -62,7 +62,7 @@ agent-matrix-daemon --state-dir /var/lib/agent-matrix --homeserver https://matri
   --user-id @pilot:matrix.example --operator @me:matrix.example --as-token-file /run/secrets/as-token
 ```
 
-It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
+The token comes from `--as-token-file` or `AGENT_MATRIX_AS_TOKEN`, which it removes from its environment once read. It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
 
 ## Starting a session
 

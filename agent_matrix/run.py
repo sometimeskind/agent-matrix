@@ -4,8 +4,10 @@
         --user-id @pilot:matrix.example --operator @me:matrix.example \\
         --as-token-file /run/secrets/as-token
 
-It reaches sessions through `room-session` (CONTAINER_HOST names the libpod socket) and
-Matrix as the application service's bot. SIGTERM and SIGINT end it without stopping any
+The token may come from AGENT_MATRIX_AS_TOKEN instead (a pod's secretKeyRef), which is removed
+from the environment once read, so no child process inherits it. It reaches sessions through
+`room-session` (CONTAINER_HOST names the libpod socket) and Matrix as the application service's
+bot. SIGTERM and SIGINT end it without stopping any
 session: a restart finds them again.
 """
 
@@ -14,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -25,11 +28,21 @@ from agent_matrix.store import Store
 
 log = logging.getLogger("agent_matrix")
 
+ENV_AS_TOKEN = "AGENT_MATRIX_AS_TOKEN"
+
+
+def as_token(path: str | None) -> str:
+    """The application service's token, from the file or else the environment, which loses it."""
+    token = os.environ.pop(ENV_AS_TOKEN, "").strip()
+    if path:
+        token = Path(path).read_text().strip()
+    if not token:
+        raise SystemExit(f"no as_token: give --as-token-file or set {ENV_AS_TOKEN}")
+    return token
+
 
 async def serve(args: argparse.Namespace) -> None:
-    token = Path(args.as_token_file).read_text().strip()
-    if not token:
-        raise SystemExit(f"{args.as_token_file} is empty")
+    token = as_token(args.as_token_file)
     store = Store.load(Path(args.state_dir))
     config = MatrixConfig(args.homeserver, args.user_id, args.operator, token)
     chat = MatrixChat(config, store)
@@ -73,7 +86,7 @@ def main() -> None:
     p.add_argument("--homeserver", required=True)
     p.add_argument("--user-id", required=True, help="the bot")
     p.add_argument("--operator", required=True, help="the one account the daemon listens to")
-    p.add_argument("--as-token-file", required=True, help="the application service's as_token")
+    p.add_argument("--as-token-file", help=f"the application service's as_token ({ENV_AS_TOKEN})")
     p.add_argument("--room-session", default="room-session", help="the session host's command")
     p.add_argument("--max-live", type=int, default=MAX_LIVE)
     p.add_argument("--memory-floor-mb", type=int, default=MEMORY_FLOOR_MB)

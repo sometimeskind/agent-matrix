@@ -101,3 +101,18 @@ def test_meminfo(tmp_path: Path) -> None:
     f = tmp_path / "meminfo"
     f.write_text("MemTotal:  8000000 kB\nMemAvailable:    2097152 kB\n")
     assert meminfo_available_mb(f) == 2048
+
+
+def test_as_token_from_env_leaves_no_copy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import os
+
+    from agent_matrix.run import ENV_AS_TOKEN, as_token
+
+    monkeypatch.setenv(ENV_AS_TOKEN, " tok\n")
+    assert as_token(None) == "tok"
+    assert ENV_AS_TOKEN not in os.environ
+    with pytest.raises(SystemExit):
+        as_token(None)
+    f = tmp_path / "t"
+    f.write_text("filetok\n")
+    assert as_token(str(f)) == "filetok"
