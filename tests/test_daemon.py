@@ -26,6 +26,7 @@ from agent_matrix.protocol import (
     encode,
 )
 from agent_matrix.store import RoomRecord, Store
+from tests.conftest import Clock
 from tests.test_hook import QUESTIONS, ask
 
 ROOM = "homelab-12"
@@ -164,19 +165,6 @@ class Rig:
         await self.chat.wait(
             lambda s: s in self.chat.said[before:] and ("ready" in s.text or "didn't" in s.text)
         )
-
-
-class Clock:
-    def __init__(self) -> None:
-        self.now = 1_000_000.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-@pytest.fixture
-def clock() -> Clock:
-    return Clock()
 
 
 @pytest.fixture

@@ -140,3 +140,18 @@ async def start_channel(env: dict[str, str]) -> AsyncIterator[Any]:
     yield start
     for c in clients:
         await c.close()
+
+
+class Clock:
+    """A wall clock the tests move by hand."""
+
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()

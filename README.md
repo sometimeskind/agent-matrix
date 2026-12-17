@@ -7,7 +7,7 @@ The homelab's working rooms ([homelab#3249](https://github.com/sometimeskind/hom
 - **`agent-matrix-stub`**: the daemon's side of the protocol with no Matrix behind it, for the tests and for live checks.
 - **`agent-matrix-config`**: writes a session's `mcp.json` and `settings.json` and prints its command line.
 
-- **The lobby daemon** (homelab#4021, chunk 8 of homelab#3249): the one process that holds `@pilot`'s Matrix connection and links it to the rooms' sessions. Its core is here (`daemon`, `grammar`, `store`, `host`); its Matrix side comes next.
+- **`agent-matrix-daemon`**: the lobby daemon (homelab#4021, chunk 8 of homelab#3249), the one process that holds `@pilot`'s Matrix connection and links it to the rooms' sessions. Its core is `daemon`, `grammar`, `store` and `host`; its Matrix side is `matrix`.
 
 The session's container is chunk 7 (homelab#3998).
 
@@ -38,6 +38,31 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 - At most four live sessions; no `new` or `resume` under 1536 MB available; a session with no message for 24 hours is stopped. A second `new` for one repo and issue is refused with the existing room's name.
 - A session that dies is noticed (its channel goes, and the host says it isn't alive, after 15 s), and `resume` starts it again.
 - A daemon restart stops no session. The map comes back from `state.json` and the host's list, the channels reconnect and replay their open approvals. A question or a plan open at the restart falls back to the terminal: its hook's connection ends with the old daemon.
+
+### Matrix
+
+`@pilot` is an application service with no URL. Every request carries the registration's `as_token` and `?user_id=<the bot>`, and the bot polls `/sync` (homelab `docs/matrix/README.md`, The bots).
+
+- **Rooms:** a Space, "Working rooms", made at the first start with the lobby in it, and a room per session in the Space. Each room invites the operator only, gives the bot and the operator power level 100, and is not encrypted. Their IDs are kept in `state.json`.
+- **Only the operator counts.** Other senders' messages and reactions are dropped. 👍 allows and 👎 denies, with any skin tone.
+- **Not passed on:**
+  - an edit (send the message again);
+  - an image or a file (text only, for now);
+  - a message older than 30 minutes, sent while the daemon was away.
+
+  Each gets a notice. A reply's quoted fallback is stripped.
+- **Push:** replies, approvals and questions go out as `m.text`. Everything else is an `m.notice`, which Synapse's default `.m.rule.suppress_notices` doesn't push.
+- **Matrix down:** a send is retried with backoff for up to an hour under one transaction ID, so a retry never posts twice. One room's sends keep their order. Sync resumes from the last batch kept in `state.json`. The first sync acts on no backlog.
+- **Typing** is refreshed every 20 s through a turn, for at most three hours.
+
+### Running it
+
+```sh
+agent-matrix-daemon --state-dir /var/lib/agent-matrix --homeserver https://matrix.example \
+  --user-id @pilot:matrix.example --operator @me:matrix.example --as-token-file /run/secrets/as-token
+```
+
+It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
 
 ## Starting a session
 
