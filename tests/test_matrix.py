@@ -70,6 +70,12 @@ class FakeMatrix:
             assert isinstance(problem, int)
             return httpx2.Response(problem, json={"errcode": "M_UNKNOWN", "error": "no"})
         if path == "/createRoom":
+            # Room version 12 (Synapse's default): the creator outranks everyone and may not be
+            # named in the power levels' users.
+            users = body.get("power_level_content_override", {}).get("users", {})
+            if BOT in users:
+                error = f"Creator user {BOT} must not appear in content.users"
+                return httpx2.Response(400, json={"errcode": "M_UNKNOWN", "error": error})
             self.rooms += 1
             return httpx2.Response(200, json={"room_id": f"!r{self.rooms}:example.org"})
         if "/send/" in path:
@@ -183,7 +189,7 @@ async def test_make_room_is_in_the_space(chat: MatrixChat, server: FakeMatrix) -
     made = [r for r in server.requests if r.path == "/createRoom"][-1]
     assert made.body["name"] == "homelab-12"
     assert made.body["topic"] == "Working room for sometimeskind/homelab#12 (claude)"
-    assert made.body["power_level_content_override"]["users"] == {BOT: 100, OPERATOR: 100}
+    assert made.body["power_level_content_override"]["users"] == {OPERATOR: 100}
     assert chat.store.meta["room:homelab-12:matrix"] == "!r3:example.org"
 
 

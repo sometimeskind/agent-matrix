@@ -43,7 +43,7 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 
 `@pilot` is an application service with no URL. Every request carries the registration's `as_token` and `?user_id=<the bot>`, and the bot polls `/sync` (homelab `docs/matrix/README.md`, The bots).
 
-- **Rooms:** a Space, "Working rooms", made at the first start with the lobby in it, and a room per session in the Space. Each room invites the operator only, gives the bot and the operator power level 100, and is not encrypted. Their IDs are kept in `state.json`.
+- **Rooms:** a Space, "Working rooms", made at the first start with the lobby in it, and a room per session in the Space. Each room invites the operator only, gives the operator power level 100 (the bot, as creator, outranks it), and is not encrypted. Their IDs are kept in `state.json`.
 - **Only the operator counts.** Other senders' messages and reactions are dropped. 👍 allows and 👎 denies, with any skin tone.
 - **Not passed on:**
   - an edit (send the message again);
