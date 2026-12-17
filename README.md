@@ -7,7 +7,37 @@ The homelab's working rooms ([homelab#3249](https://github.com/sometimeskind/hom
 - **`agent-matrix-stub`**: the daemon's side of the protocol with no Matrix behind it, for the tests and for live checks.
 - **`agent-matrix-config`**: writes a session's `mcp.json` and `settings.json` and prints its command line.
 
-The lobby daemon itself is homelab#3249's chunk 8. The session's container is chunk 7 (homelab#3998).
+- **The lobby daemon** (homelab#4021, chunk 8 of homelab#3249): the one process that holds `@pilot`'s Matrix connection and links it to the rooms' sessions. Its core is here (`daemon`, `grammar`, `store`, `host`); its Matrix side comes next.
+
+The session's container is chunk 7 (homelab#3998).
+
+## The daemon
+
+The core takes the operator's lobby messages, room messages and reactions from the chat side and answers through a `Chat` interface. It starts and reads sessions through a `SessionHost`, which is homelab's `room-session` (`ucore/rooms/room-session.py`) through the libpod socket.
+
+**Its volume** holds a directory per room and the room map:
+
+```
+<root>/state.json              the rooms it made, and the chat side's keys
+<root>/rooms/<room>/token      made once, with the room
+<root>/rooms/<room>/daemon.sock
+```
+
+A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-matrix` (a `subPath` of the daemon's volume). The daemon's mounts never change, so a room made while it runs needs no restart. A room can't change its token or plant a symlink there, and it can't see another room's directory. A missing directory fails the pod's start, so the daemon makes it before it starts the session. Tried on pilot on 2026-12-17 (podman 6.2.1, SELinux enforcing): a room at another MCS level read its token and connected, and couldn't write.
+
+**The lobby** takes `new <repo> [issue] [harness]`, `list` and `stop <room>` (`grammar.py`). A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue.
+
+**A room** takes `!status`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]` and a question's numbers. Anything else goes to the session.
+
+**What it decides:**
+
+- An approval, a question or a plan gets a five-letter ID and a message in the room. The first answer counts, and a later one gets a notice. Nothing is settled on a timeout.
+- A permission's answer that doesn't reach the channel leaves it open. A replayed request that was settled gets its answer again, not a new message.
+- A plan is allowed by the dialog's keys, read from the screen (`Yes, manually approve edits`), and denied through the hook with the operator's reason.
+- A turn's typing indicator runs from `UserPromptSubmit` to `Stop`. A turn that ends without a `reply` posts its last message.
+- At most four live sessions; no `new` or `resume` under 1536 MB available; a session with no message for 24 hours is stopped. A second `new` for one repo and issue is refused with the existing room's name.
+- A session that dies is noticed (its channel goes, and the host says it isn't alive, after 15 s), and `resume` starts it again.
+- A daemon restart stops no session. The map comes back from `state.json` and the host's list, the channels reconnect and replay their open approvals. A question or a plan open at the restart falls back to the terminal: its hook's connection ends with the old daemon.
 
 ## Starting a session
 

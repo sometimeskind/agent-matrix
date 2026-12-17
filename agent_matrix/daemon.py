@@ -1,0 +1,782 @@
+"""The lobby daemon's core: rooms, their sessions and what is open in them, with no Matrix in it.
+
+The chat side (Matrix, in the daemon proper; a fake in the tests) hands the core the
+operator's lobby messages, room messages and reactions, and the core answers through `Chat`.
+Sessions are started and read through a `SessionHost`. Each room has a socket of its own, on
+the daemon's volume, where the room's channel and hooks connect (`agent_matrix.protocol`).
+
+What the core decides:
+
+- The lobby's grammar: `new`, `list`, `stop`. A second `new` for one repo and issue is
+  refused with the existing room's name. No `new` or `resume` past the live-session limit or
+  under the memory floor.
+- An approval, a question or a plan gets an ID and a message in the room. The first answer
+  counts; a later one gets a notice. Nothing is ever settled on a timeout or by anyone but the
+  operator (the chat side passes on the operator's messages only).
+- A plan is allowed with the dialog's keys, since a hook can't allow one (homelab
+  docs/pilot/notes/working-room-channel-and-hooks.md), and denied through the hook with the
+  operator's reason.
+- A session that dies is noticed (its channel goes and the host says it isn't alive), and
+  `resume` starts it again. One with no message for the idle limit is stopped.
+- A restart of the daemon stops no session: the room map comes back from the volume and the
+  host's list, each channel reconnects and replays its open approvals.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import logging
+import os
+import re
+import secrets
+import string
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+from agent_matrix import grammar
+from agent_matrix.host import HostError, SessionHost
+from agent_matrix.protocol import MAX_FRAME, VERSION, Frame, ProtocolError, decode, encode
+from agent_matrix.store import RoomRecord, Store, StoreError
+
+log = logging.getLogger("agent_matrix.daemon")
+
+LOBBY = "lobby"  # never a room's name: those always have a dash
+
+MAX_LIVE = 4
+MEMORY_FLOOR_MB = 1536  # the dispatcher's own floor on pilot
+IDLE_LIMIT = 24 * 3600.0
+DEATH_GRACE = 15.0  # the channel reconnects in about 6 s after a daemon restart
+PLAN_DIALOG_WAIT = 20.0
+KEEP_SETTLED = 100
+
+# The plan dialog, as Claude Code 2.1.351 draws it. The option the daemon takes leaves each
+# edit to be approved in the room.
+PLAN_DIALOG = re.compile(r"Would you like to proceed", re.IGNORECASE)
+PLAN_OPTION = re.compile(r"manually approve", re.IGNORECASE)
+# The highlighted option is the line with the pointer (U+276F), as room-session reads it.
+POINTER = re.compile("^\\s*\u276f\\s*(?:\\d+\\.\\s*)?(.+?)\\s*$", re.MULTILINE)
+MAX_MOVES = 6
+
+
+class Chat(Protocol):
+    """The chat side. `room` is a room's name or LOBBY."""
+
+    async def say(self, room: str, text: str, *, notice: bool = False) -> str | None:
+        """Post text; a notice pushes nothing. Returns the message's ID, for reactions."""
+        ...
+
+    async def typing(self, room: str, on: bool) -> None: ...
+
+    async def make_room(self, record: RoomRecord) -> None:
+        """Make the room's chat room and invite the operator."""
+        ...
+
+
+Kind = Literal["permission", "question", "plan"]
+State = Literal["starting", "running", "stopping", "stopped"]
+
+
+@dataclass
+class Pending:
+    id: str
+    kind: Kind
+    frame: Frame
+    # The hook's connection, which waits for the answer (a question or a plan).
+    writer: asyncio.StreamWriter | None = None
+    message_id: str | None = None
+
+
+@dataclass
+class Room:
+    record: RoomRecord
+    state: State = "stopped"
+    server: asyncio.Server | None = None
+    channel: asyncio.StreamWriter | None = None
+    pending: dict[str, Pending] = field(default_factory=dict[str, Pending])
+    # id -> "allow", "deny", "answered" or "withdrawn": a second answer gets a notice, and a
+    # replayed permission request that was settled is settled again.
+    settled: dict[str, str] = field(default_factory=dict[str, str])
+    by_message: dict[str, str] = field(default_factory=dict[str, str])
+    in_turn: bool = False
+    replied: bool = False
+
+    @property
+    def name(self) -> str:
+        return self.record.name
+
+    def settle(self, pending_id: str, how: str) -> None:
+        p = self.pending.pop(pending_id, None)
+        if p is not None and p.message_id is not None:
+            self.by_message.pop(p.message_id, None)
+        self.settled[pending_id] = how
+        while len(self.settled) > KEEP_SETTLED:
+            del self.settled[next(iter(self.settled))]
+
+
+def _ago(seconds: float) -> str:
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+class Daemon:
+    def __init__(
+        self,
+        store: Store,
+        host: SessionHost,
+        chat: Chat,
+        *,
+        max_live: int = MAX_LIVE,
+        memory_floor_mb: int = MEMORY_FLOOR_MB,
+        idle_limit: float = IDLE_LIMIT,
+        death_grace: float = DEATH_GRACE,
+        plan_dialog_wait: float = PLAN_DIALOG_WAIT,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.store = store
+        self.host = host
+        self.chat = chat
+        self.max_live = max_live
+        self.memory_floor_mb = memory_floor_mb
+        self.idle_limit = idle_limit
+        self.death_grace = death_grace
+        self.plan_dialog_wait = plan_dialog_wait
+        self.clock = clock
+        self.rooms: dict[str, Room] = {}
+        self._tasks: set[asyncio.Task[Any]] = set()
+
+    # --- lifecycle --------------------------------------------------------------------------
+
+    async def start(self) -> None:
+        """Rebuild the room map from the volume and the host, and open every room's socket."""
+        listed = await self.host.list()
+        for name, record in list(self.store.rooms.items()):
+            if name not in listed:
+                log.info("room %s: no pod and no volume left, forgetting it", name)
+                self.store.forget(name)
+                continue
+            room = Room(record, state="running" if listed[name].running else "stopped")
+            self.rooms[name] = room
+            await self._listen(room)
+        for name in listed.keys() - self.rooms.keys():
+            log.warning("room %s is on the host but not in the daemon's map: left alone", name)
+
+    async def close(self) -> None:
+        for task in list(self._tasks):
+            task.cancel()
+        for room in self.rooms.values():
+            await self._unlisten(room)
+
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
+        task: asyncio.Task[Any] = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def reconcile(self) -> None:
+        """Notice dead sessions and forgotten rooms, and stop idle sessions. Run every minute."""
+        try:
+            listed = await self.host.list()
+        except HostError as e:
+            log.warning("reconcile: %s", e)
+            return
+        now = self.clock()
+        for room in list(self.rooms.values()):
+            if room.state in ("starting", "stopping"):
+                continue
+            host_room = listed.get(room.name)
+            if host_room is None and room.state == "stopped":
+                log.info("room %s: removed from the host, forgetting it", room.name)
+                await self._unlisten(room)
+                del self.rooms[room.name]
+                self.store.forget(room.name)
+            elif room.state == "running" and (host_room is None or not host_room.running):
+                await self._died(room)
+            elif room.state == "running" and now - room.record.last_message > self.idle_limit:
+                await self._stop_session(
+                    room, f"no message for {_ago(now - room.record.last_message)}"
+                )
+
+    async def run(self, interval: float = 60.0) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            await self.reconcile()
+
+    # --- the chat side's entry points ---------------------------------------------------------
+
+    async def lobby(self, text: str) -> None:
+        """A message from the operator in the lobby."""
+        try:
+            cmd = grammar.parse_lobby(text)
+        except grammar.GrammarError as e:
+            await self._notice(LOBBY, str(e))
+            return
+        match cmd:
+            case grammar.New():
+                await self._new(cmd)
+            case grammar.List():
+                await self._notice(LOBBY, self._list_text())
+            case grammar.Stop(room=name):
+                room = self.rooms.get(name)
+                if room is None:
+                    await self._notice(LOBBY, f"No room `{name}`.")
+                elif room.state != "running":
+                    await self._notice(LOBBY, f"`{name}` is {room.state}.")
+                else:
+                    await self._stop_session(room, "on `stop` in the lobby")
+                    await self._notice(LOBBY, f"Stopped `{name}`.")
+
+    async def room_message(self, name: str, text: str) -> None:
+        """A message from the operator in a room."""
+        room = self.rooms.get(name)
+        if room is None:
+            log.warning("message for unknown room %s", name)
+            return
+        cmd = grammar.parse_room(text)
+        match cmd:
+            case grammar.Status():
+                await self._notice(name, self._status_text(room))
+                return
+            case grammar.StopRoom():
+                if room.state == "running":
+                    await self._stop_session(room, "on `!stop`")
+                else:
+                    await self._notice(name, f"The session is {room.state}.")
+                return
+            case grammar.Resume():
+                await self._resume(room)
+                return
+            case grammar.Settle(id=pid, allow=allow, reason=reason):
+                if pid in room.pending or pid in room.settled:
+                    await self._settle(room, pid, allow, reason)
+                    return
+            case grammar.Numbers(choices=choices):
+                question = next((p for p in room.pending.values() if p.kind == "question"), None)
+                if question is not None:
+                    await self._answer(room, question, choices)
+                    return
+            case grammar.Text():
+                pass
+        await self._to_session(room, text)
+
+    async def reaction(self, name: str, message_id: str, allow: bool) -> None:
+        """👍 (allow) or 👎 from the operator on one of the daemon's messages in a room."""
+        room = self.rooms.get(name)
+        if room is None:
+            return
+        pid = room.by_message.get(message_id)
+        if pid is not None:
+            await self._settle(room, pid, allow, "")
+
+    # --- the lobby --------------------------------------------------------------------------
+
+    def _live_count(self) -> int:
+        return sum(1 for r in self.rooms.values() if r.state != "stopped")
+
+    def _cannot_start(self) -> str | None:
+        if self._live_count() >= self.max_live:
+            return f"{self.max_live} sessions are live: stop one first."
+        try:
+            available = self.host.available_mb()
+        except (HostError, OSError) as e:
+            return f"The available memory can't be read ({e})."
+        if available < self.memory_floor_mb:
+            floor = self.memory_floor_mb
+            return f"Only {available} MB of memory is available (the floor is {floor})."
+        return None
+
+    async def _new(self, cmd: grammar.New) -> None:
+        if cmd.harness != grammar.DEFAULT_HARNESS:
+            await self._notice(LOBBY, f"The `{cmd.harness}` harness isn't available yet.")
+            return
+        if cmd.issue is not None:
+            for room in self.rooms.values():
+                if room.record.repo == cmd.repo and room.record.issue == cmd.issue:
+                    hint = " Send `resume` there." if room.state == "stopped" else ""
+                    await self._notice(
+                        LOBBY, f"`{room.name}` is already the room for {self._what(room)}.{hint}"
+                    )
+                    return
+        reason = self._cannot_start()
+        if reason is not None:
+            await self._notice(LOBBY, reason)
+            return
+        try:
+            name = await self._free_name(cmd)
+            record = RoomRecord(
+                name=name, repo=cmd.repo, issue=cmd.issue, harness=cmd.harness,
+                created=self.clock(), last_message=self.clock(),
+            )  # fmt: skip
+            self.store.add(record)
+        except (grammar.GrammarError, StoreError, HostError) as e:
+            await self._notice(LOBBY, f"No room made: {e}")
+            return
+        room = Room(record, state="starting")
+        self.rooms[name] = room
+        try:
+            await self._listen(room)
+            await self.chat.make_room(record)
+        except Exception as e:
+            log.exception("room %s: not made", name)
+            await self._unlisten(room)
+            del self.rooms[name]
+            self.store.forget(name)
+            await self._notice(LOBBY, f"No room made: {e}")
+            return
+        await self._notice(LOBBY, f"Made `{name}` for {self._what(room)}; its session is starting.")
+        self._spawn(self._start_session(room))
+
+    async def _free_name(self, cmd: grammar.New) -> str:
+        taken = set(self.rooms) | set(await self.host.list())
+        if cmd.issue is not None:
+            name = grammar.room_name(cmd.repo, str(cmd.issue))
+            if name in taken:
+                raise grammar.GrammarError(f"the name `{name}` is taken by another repo's room")
+            return name
+        n = 1
+        while (name := grammar.room_name(cmd.repo, str(n))) in taken:
+            n += 1
+        return name
+
+    @staticmethod
+    def _what(room: Room) -> str:
+        r = room.record
+        return f"{r.repo}#{r.issue}" if r.issue is not None else r.repo
+
+    def _list_text(self) -> str:
+        if not self.rooms:
+            return "No rooms."
+        now = self.clock()
+        lines = [
+            f"- `{r.name}`: {r.state}, {self._what(r)}, "
+            f"last message {_ago(now - r.record.last_message)} ago"
+            for r in sorted(self.rooms.values(), key=lambda r: r.name)
+        ]
+        return "\n".join(lines)
+
+    def _status_text(self, room: Room) -> str:
+        now = self.clock()
+        parts = [f"The session is {room.state}"]
+        if room.state == "running":
+            parts.append("in a turn" if room.in_turn else "waiting for a message")
+            if room.channel is None:
+                parts.append("its channel isn't connected")
+        parts.append(f"the last message was {_ago(now - room.record.last_message)} ago")
+        text = ", ".join(parts) + "."
+        if room.pending:
+            text += " Open: " + ", ".join(f"{p.kind} `{p.id}`" for p in room.pending.values())
+            text += "."
+        return text
+
+    # --- sessions ---------------------------------------------------------------------------
+
+    async def _start_session(self, room: Room) -> None:
+        room.state = "starting"
+        try:
+            await self.host.start(room.name, room.record.repo, room.record.harness)
+        except HostError as e:
+            room.state = "stopped"
+            await self._notice(room.name, f"The session didn't start: {e}")
+            return
+        room.state = "running"
+        room.record.last_message = self.clock()
+        self.store.touch(room.name, room.record.last_message)
+        await self._notice(room.name, "The session is ready.")
+
+    async def _resume(self, room: Room) -> None:
+        if room.state != "stopped":
+            await self._notice(room.name, f"The session is already {room.state}.")
+            return
+        reason = self._cannot_start()
+        if reason is not None:
+            await self._notice(room.name, reason)
+            return
+        room.state = "starting"
+        await self._notice(room.name, "Resuming the session.")
+        self._spawn(self._start_session(room))
+
+    async def _stop_session(self, room: Room, why: str) -> None:
+        room.state = "stopping"
+        try:
+            await self.host.stop(room.name)
+        except HostError as e:
+            await self._notice(room.name, f"The session didn't stop cleanly: {e}")
+        room.state = "stopped"
+        await self._end(room, f"Stopped the session ({why}). `resume` starts it again.")
+
+    async def _died(self, room: Room) -> None:
+        room.state = "stopped"
+        await self._end(room, "The session ended. `resume` starts it again.")
+
+    async def _end(self, room: Room, text: str) -> None:
+        for p in list(room.pending.values()):
+            room.settle(p.id, "withdrawn")
+            if p.writer is not None:
+                p.writer.close()
+        if room.channel is not None:
+            room.channel.close()
+            room.channel = None
+        if room.in_turn:
+            room.in_turn = False
+            await self._typing(room.name, False)
+        await self._notice(room.name, text)
+
+    async def _check_death(self, room: Room) -> None:
+        await asyncio.sleep(self.death_grace)
+        if room.state != "running" or room.channel is not None:
+            return
+        if not await self._alive(room, default=True):
+            await self._died(room)
+
+    async def _alive(self, room: Room, default: bool = False) -> bool:
+        try:
+            return await self.host.alive(room.name)
+        except HostError as e:
+            log.warning("room %s: alive: %s", room.name, e)
+            return default
+
+    # --- messages and prompts ---------------------------------------------------------------
+
+    async def _to_session(self, room: Room, text: str) -> None:
+        if room.state == "stopped":
+            await self._notice(room.name, "The session is stopped. `resume` starts it again.")
+            return
+        if room.channel is None:
+            await self._notice(
+                room.name, "The session isn't connected yet; nothing was sent. Try again shortly."
+            )
+            return
+        frame = {"type": "message", "text": text, "chat_id": room.name}
+        if not await self._write(room.channel, frame):
+            await self._notice(room.name, "The session's channel dropped; nothing was sent.")
+            return
+        room.record.last_message = self.clock()
+        self.store.touch(room.name, room.record.last_message)
+
+    def _new_id(self, room: Room) -> str:
+        while True:
+            pid = "".join(secrets.choice(string.ascii_lowercase) for _ in range(5))
+            if pid not in room.pending and pid not in room.settled:
+                return pid
+
+    async def _open(self, room: Room, pending: Pending, text: str) -> None:
+        room.pending[pending.id] = pending
+        message_id = await self._say(room.name, text)
+        if message_id is not None and pending.id in room.pending:
+            pending.message_id = message_id
+            room.by_message[message_id] = pending.id
+
+    async def _settle(self, room: Room, pid: str, allow: bool, reason: str) -> None:
+        p = room.pending.get(pid)
+        if p is None:
+            how = room.settled.get(pid)
+            text = {
+                "allow": f"`{pid}` was already allowed.",
+                "deny": f"`{pid}` was already denied.",
+                "answered": f"`{pid}` was already answered.",
+            }.get(how or "", f"Nothing is open by `{pid}`.")
+            await self._notice(room.name, text)
+            return
+        match p.kind:
+            case "question":
+                await self._notice(room.name, f"Answer `{pid}` with its number.")
+            case "permission":
+                if room.channel is None:
+                    await self._notice(
+                        room.name, f"The session isn't connected; `{pid}` stays open."
+                    )
+                    return
+                behavior = "allow" if allow else "deny"
+                frame = {"type": "permission", "request_id": pid, "behavior": behavior}
+                if not await self._write(room.channel, frame):
+                    await self._notice(
+                        room.name, f"The answer didn't reach the session; `{pid}` stays open."
+                    )
+                    return
+                room.settle(pid, behavior)
+            case "plan":
+                behavior = "allow" if allow else "deny"
+                room.settle(pid, behavior)
+                if allow:
+                    await self._allow_plan(room, p)
+                else:
+                    frame: Frame = {"type": "verdict", "behavior": "deny"}
+                    frame["message"] = reason or "The operator didn't approve the plan."
+                    await self._answer_hook(room, p, frame)
+
+    async def _allow_plan(self, room: Room, p: Pending) -> None:
+        """Let the hook go, then take the dialog's option that leaves edits to the room."""
+        if not await self._answer_hook(room, p, {"type": "verdict", "behavior": "allow"}):
+            return
+        deadline = time.monotonic() + self.plan_dialog_wait
+        moves = 0
+        try:
+            while time.monotonic() < deadline:
+                screen = await self.host.screen(room.name)
+                pointed = [m.group(1) for m in POINTER.finditer(screen)]
+                if not PLAN_DIALOG.search(screen) or not pointed:
+                    await asyncio.sleep(0.5)
+                    continue
+                if PLAN_OPTION.search(pointed[-1]):
+                    await self.host.keys(room.name, "Enter")
+                    return
+                if moves >= MAX_MOVES:
+                    break
+                await self.host.keys(room.name, "Down")
+                moves += 1
+                await asyncio.sleep(0.3)
+        except HostError as e:
+            log.warning("room %s: plan dialog: %s", room.name, e)
+        await self._notice(
+            room.name, f"The plan dialog for `{p.id}` wasn't found; it waits in the terminal."
+        )
+
+    async def _answer(self, room: Room, p: Pending, choices: tuple[tuple[int, ...], ...]) -> None:
+        questions: list[dict[str, Any]] = p.frame.get("questions") or []
+        if len(choices) != len(questions):
+            n = len(questions)
+            await self._notice(room.name, f"`{p.id}` wants one number per question, {n} in all.")
+            return
+        answers: dict[str, str] = {}
+        for i, (q, picked) in enumerate(zip(questions, choices, strict=True), start=1):
+            options: list[dict[str, Any]] = q.get("options") or []
+            if any(not 1 <= n <= len(options) for n in picked):
+                await self._notice(room.name, f"Question {i} has options 1 to {len(options)}.")
+                return
+            if len(picked) > 1 and not q.get("multiSelect"):
+                await self._notice(room.name, f"Question {i} takes one option.")
+                return
+            answers[str(q.get("question", ""))] = ", ".join(
+                str(options[n - 1].get("label", "")) for n in picked
+            )
+        room.settle(p.id, "answered")
+        await self._answer_hook(room, p, {"type": "answer", "answers": answers})
+
+    async def _answer_hook(self, room: Room, p: Pending, frame: Frame) -> bool:
+        """Answer a waiting hook, settled by the caller first, so its going isn't a withdrawal."""
+        if p.writer is None:
+            return False
+        sent = await self._write(p.writer, frame)
+        p.writer.close()
+        if not sent:
+            await self._notice(room.name, f"`{p.id}` no longer waits: the answer wasn't taken.")
+        return sent
+
+    @staticmethod
+    def _permission_text(pid: str, frame: Frame) -> str:
+        text = f"🔐 Approval `{pid}`: **{frame.get('tool_name', '?')}**"
+        if frame.get("description"):
+            text += f": {frame['description']}"
+        if frame.get("input_preview"):
+            text += f"\n```\n{frame['input_preview']}\n```"
+        return text + f"\nReact 👍 or 👎, or send `yes {pid}` / `no {pid}`."
+
+    @staticmethod
+    def _question_text(pid: str, frame: Frame) -> str:
+        questions: list[dict[str, Any]] = frame.get("questions") or []
+        lines = [f"❓ Question `{pid}`:"]
+        for i, q in enumerate(questions, start=1):
+            head = f"{i}. " if len(questions) > 1 else ""
+            more = " (one or more, joined by commas)" if q.get("multiSelect") else ""
+            lines.append(f"{head}**{q.get('question', '')}**{more}")
+            for n, o in enumerate(q.get("options") or [], start=1):
+                desc = f": {o['description']}" if o.get("description") else ""
+                lines.append(f"    {n}. {o.get('label', '')}{desc}")
+        if len(questions) > 1:
+            lines.append("Answer with one number per question, in order, such as `2 1`.")
+        else:
+            lines.append("Answer with its number.")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _plan_text(pid: str, frame: Frame) -> str:
+        return (
+            f"📋 Plan `{pid}`:\n\n{frame.get('plan', '')}\n\n"
+            f"React 👍 to approve it (each edit is then approved here), or send "
+            f"`no {pid} <what to change>`."
+        )
+
+    # --- the room's socket ------------------------------------------------------------------
+
+    async def _listen(self, room: Room) -> None:
+        path = self.store.socket_path(room.name)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # The daemon's own directory, which no room can write: a leftover socket is its own.
+        if path.is_socket():
+            path.unlink()
+
+        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._serve(room, reader, writer)
+
+        room.server = await asyncio.start_unix_server(serve, str(path), limit=MAX_FRAME + 1)
+        os.chmod(path, 0o600)
+
+    async def _unlisten(self, room: Room) -> None:
+        if room.server is not None:
+            room.server.close()
+            room.server = None
+        for p in room.pending.values():
+            if p.writer is not None:
+                p.writer.close()
+        if room.channel is not None:
+            room.channel.close()
+            room.channel = None
+
+    async def _serve(
+        self, room: Room, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            hello = decode(await reader.readline())
+            expected = self.store.token(room.name)
+            token = hello.get("token")
+            if (
+                hello["type"] != "hello"
+                or hello.get("v") != VERSION
+                or hello.get("room") != room.name
+                or expected is None
+                or not isinstance(token, str)
+                or not hmac.compare_digest(token.encode(), expected.encode())
+            ):
+                log.warning("room %s: hello refused (role %s)", room.name, hello.get("role"))
+                await self._write(writer, {"type": "refused", "reason": "unknown room or token"})
+                return
+            await self._write(writer, {"type": "welcome"})
+            if hello.get("role") == "channel":
+                await self._serve_channel(room, reader, writer)
+            else:
+                await self._serve_hook(room, reader, writer)
+        except (ProtocolError, ConnectionError, asyncio.IncompleteReadError, ValueError) as e:
+            log.info("room %s: connection ended: %s", room.name, e)
+        finally:
+            writer.close()
+
+    async def _serve_channel(
+        self, room: Room, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        if room.state == "stopping":
+            return
+        if room.state == "stopped":
+            # A session the daemon took for dead is up after all (a host call that failed).
+            if not await self._alive(room):
+                return
+            room.state = "running"
+        old, room.channel = room.channel, writer
+        if old is not None:
+            old.close()
+        try:
+            while line := await reader.readline():
+                await self._from_channel(room, decode(line))
+        finally:
+            if room.channel is writer:
+                room.channel = None
+                if room.state == "running":
+                    self._spawn(self._check_death(room))
+
+    async def _from_channel(self, room: Room, frame: Frame) -> None:
+        match frame["type"]:
+            case "reply":
+                text = frame.get("text")
+                if isinstance(text, str) and text:
+                    room.replied = True
+                    room.record.last_message = self.clock()
+                    self.store.touch(room.name, room.record.last_message)
+                    await self._say(room.name, text)
+            case "permission_request":
+                await self._permission_request(room, frame)
+            case other:
+                log.info("room %s: channel frame %s ignored", room.name, other)
+
+    async def _permission_request(self, room: Room, frame: Frame) -> None:
+        pid = frame.get("request_id")
+        if not isinstance(pid, str) or not grammar.ID_RE.match(pid):
+            log.warning("room %s: permission request without a valid id", room.name)
+            return
+        if pid in room.pending:
+            return  # a replay of one already posted
+        how = room.settled.get(pid)
+        if how in ("allow", "deny") and room.channel is not None:
+            # Settled, but the answer was lost with the old connection: send it again.
+            frame = {"type": "permission", "request_id": pid, "behavior": how}
+            await self._write(room.channel, frame)
+            return
+        await self._open(room, Pending(pid, "permission", frame), self._permission_text(pid, frame))
+
+    async def _serve_hook(
+        self, room: Room, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        line = await reader.readline()
+        if not line:
+            return
+        frame = decode(line)
+        kind = frame["type"]
+        if kind == "event":
+            await self._event(room, frame)
+            return
+        if kind not in ("question", "plan"):
+            log.info("room %s: hook frame %s ignored", room.name, kind)
+            return
+        pid = self._new_id(room)
+        p = Pending(pid, "question" if kind == "question" else "plan", frame, writer)
+        text = (self._question_text if kind == "question" else self._plan_text)(pid, frame)
+        await self._open(room, p, text)
+        with contextlib.suppress(ConnectionError):
+            await reader.read()  # until the hook goes away, answered or not
+        if pid in room.pending:
+            room.settle(pid, "withdrawn")
+            await self._notice(room.name, f"`{pid}` was settled in the terminal or withdrawn.")
+
+    async def _event(self, room: Room, frame: Frame) -> None:
+        match frame.get("event"):
+            case "UserPromptSubmit":
+                room.in_turn, room.replied = True, False
+                await self._typing(room.name, True)
+            case "Stop":
+                room.in_turn = False
+                await self._typing(room.name, False)
+                last = frame.get("last_assistant_message")
+                if not room.replied and isinstance(last, str) and last.strip():
+                    room.record.last_message = self.clock()
+                    self.store.touch(room.name, room.record.last_message)
+                    await self._say(room.name, last)
+            case "SessionStart":
+                source = frame.get("source")
+                if source in ("compact", "clear"):
+                    what = "compacted" if source == "compact" else "cleared"
+                    await self._notice(room.name, f"The session's context was {what}.")
+            case other:
+                log.info("room %s: event %s ignored", room.name, other)
+
+    # --- output -----------------------------------------------------------------------------
+
+    @staticmethod
+    async def _write(writer: asyncio.StreamWriter, frame: Frame) -> bool:
+        """Send a frame; False when the connection has gone."""
+        try:
+            writer.write(encode(frame))
+            await writer.drain()
+        except (ConnectionError, OSError) as e:
+            log.info("frame %s not sent: %s", frame.get("type"), e)
+            return False
+        return True
+
+    async def _say(self, room: str, text: str, *, notice: bool = False) -> str | None:
+        try:
+            return await self.chat.say(room, text, notice=notice)
+        except Exception:
+            log.exception("room %s: not sent", room)
+            return None
+
+    async def _notice(self, room: str, text: str) -> None:
+        await self._say(room, text, notice=True)
+
+    async def _typing(self, room: str, on: bool) -> None:
+        try:
+            await self.chat.typing(room, on)
+        except Exception:
+            log.exception("room %s: typing not sent", room)
