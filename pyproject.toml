@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-matrix"
+version = "0.1.0"
+description = "The homelab's working rooms: the channel and hook client between a Claude Code session and the lobby daemon"
+requires-python = ">=3.13"
+dependencies = [
+    # Pinned exactly: the channel relies on serve_loop's handshake-only era and on a private
+    # handle (ServerSession._connection). tests/test_channel.py checks both on every bump.
+    "mcp==2.3.0",
+    "anyio>=4.16.0,<5",
+    "pydantic>=2.14.4,<3",
+]
+
+[project.scripts]
+agent-matrix-channel = "agent_matrix.channel:main"
+agent-matrix-hook = "agent_matrix.hook:main"
+agent-matrix-stub = "agent_matrix.stub:main"
+agent-matrix-config = "agent_matrix.config:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["agent_matrix*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pyright]
+include = ["agent_matrix", "tests"]
+pythonVersion = "3.13"
+typeCheckingMode = "strict"
