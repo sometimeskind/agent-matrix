@@ -1,0 +1,13 @@
+version: 2
+updates:
+  # mcp is pinned exactly in pyproject.toml: a bump must pass tests/test_channel.py, which
+  # checks the handshake era and the channel's capabilities (homelab#3251).
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
