@@ -20,6 +20,9 @@ What the core decides:
   `resume` starts it again. One with no message for the idle limit is stopped.
 - A restart of the daemon stops no session: the room map comes back from the volume and the
   host's list, each channel reconnects and replays its open approvals.
+
+Each thing the core does to a room is one INFO line, naming the room and the cause, so a room's
+history can be read in the journal. No line holds message text: rooms are personal data.
 """
 
 from __future__ import annotations
@@ -200,7 +203,7 @@ class Daemon:
                 await self._died(room)
             elif room.state == "running" and now - room.record.last_message > self.idle_limit:
                 await self._stop_session(
-                    room, f"no message for {_ago(now - room.record.last_message)}"
+                    room, f"no message for {_ago(now - room.record.last_message)}", "idle"
                 )
 
     async def run(self, interval: float = 60.0) -> None:
@@ -229,7 +232,7 @@ class Daemon:
                 elif room.state != "running":
                     await self._notice(LOBBY, f"`{name}` is {room.state}.")
                 else:
-                    await self._stop_session(room, "on `stop` in the lobby")
+                    await self._stop_session(room, "on `stop` in the lobby", "stop")
                     await self._notice(LOBBY, f"Stopped `{name}`.")
 
     async def room_message(self, name: str, text: str) -> None:
@@ -245,7 +248,7 @@ class Daemon:
                 return
             case grammar.StopRoom():
                 if room.state == "running":
-                    await self._stop_session(room, "on `!stop`")
+                    await self._stop_session(room, "on `!stop`", "!stop")
                 else:
                     await self._notice(name, f"The session is {room.state}.")
                 return
@@ -254,7 +257,7 @@ class Daemon:
                 return
             case grammar.Settle(id=pid, allow=allow, reason=reason):
                 if pid in room.pending or pid in room.settled:
-                    await self._settle(room, pid, allow, reason)
+                    await self._settle(room, pid, allow, reason, "text")
                     return
             case grammar.Numbers(choices=choices):
                 question = next((p for p in room.pending.values() if p.kind == "question"), None)
@@ -272,40 +275,49 @@ class Daemon:
             return
         pid = room.by_message.get(message_id)
         if pid is not None:
-            await self._settle(room, pid, allow, "")
+            await self._settle(room, pid, allow, "", "reaction")
 
     # --- the lobby --------------------------------------------------------------------------
 
     def _live_count(self) -> int:
         return sum(1 for r in self.rooms.values() if r.state != "stopped")
 
-    def _cannot_start(self) -> str | None:
+    def _cannot_start(self) -> tuple[str, str] | None:
+        """Why no session can start now: the text for the chat and the cause for the journal."""
         if self._live_count() >= self.max_live:
-            return f"{self.max_live} sessions are live: stop one first."
+            live = f"{self.max_live} sessions are live"
+            return f"{live}: stop one first.", live
         try:
             available = self.host.available_mb()
         except (HostError, OSError) as e:
-            return f"The available memory can't be read ({e})."
+            return f"The available memory can't be read ({e}).", f"memory unreadable: {e}"
         if available < self.memory_floor_mb:
             floor = self.memory_floor_mb
-            return f"Only {available} MB of memory is available (the floor is {floor})."
+            return (
+                f"Only {available} MB of memory is available (the floor is {floor}).",
+                f"{available} MB available, under the floor of {floor} MB",
+            )
         return None
 
     async def _new(self, cmd: grammar.New) -> None:
+        what = f"{cmd.repo}#{cmd.issue}" if cmd.issue is not None else cmd.repo
         if cmd.harness != grammar.DEFAULT_HARNESS:
+            log.info("new for %s refused: harness %s isn't available", what, cmd.harness)
             await self._notice(LOBBY, f"The `{cmd.harness}` harness isn't available yet.")
             return
         if cmd.issue is not None:
             for room in self.rooms.values():
                 if room.record.repo == cmd.repo and room.record.issue == cmd.issue:
+                    log.info("new for %s refused: duplicate of room %s", what, room.name)
                     hint = " Send `resume` there." if room.state == "stopped" else ""
                     await self._notice(
                         LOBBY, f"`{room.name}` is already the room for {self._what(room)}.{hint}"
                     )
                     return
-        reason = self._cannot_start()
-        if reason is not None:
-            await self._notice(LOBBY, reason)
+        cannot = self._cannot_start()
+        if cannot is not None:
+            log.info("new for %s refused: %s", what, cannot[1])
+            await self._notice(LOBBY, cannot[0])
             return
         try:
             name = await self._free_name(cmd)
@@ -315,6 +327,7 @@ class Daemon:
             )  # fmt: skip
             self.store.add(record)
         except (grammar.GrammarError, StoreError, HostError) as e:
+            log.info("new for %s refused: %s", what, e)
             await self._notice(LOBBY, f"No room made: {e}")
             return
         room = Room(record, state="starting")
@@ -329,6 +342,7 @@ class Daemon:
             self.store.forget(name)
             await self._notice(LOBBY, f"No room made: {e}")
             return
+        log.info("room %s: made for %s", name, what)
         await self._notice(LOBBY, f"Made `{name}` for {self._what(room)}; its session is starting.")
         self._spawn(self._start_session(room))
 
@@ -383,36 +397,46 @@ class Daemon:
             await self.host.start(room.name, r.repo, r.harness, r.issue)
         except HostError as e:
             room.state = "stopped"
+            log.info("room %s: session start failed: %s", room.name, e)
             await self._notice(room.name, f"The session didn't start: {e}")
             return
         room.state = "running"
         room.record.last_message = self.clock()
         self.store.touch(room.name, room.record.last_message)
+        log.info("room %s: session started", room.name)
         await self._notice(room.name, "The session is ready.")
 
     async def _resume(self, room: Room) -> None:
         if room.state != "stopped":
+            log.info("room %s: resume refused: the session is %s", room.name, room.state)
             await self._notice(room.name, f"The session is already {room.state}.")
             return
-        reason = self._cannot_start()
-        if reason is not None:
-            await self._notice(room.name, reason)
+        cannot = self._cannot_start()
+        if cannot is not None:
+            log.info("room %s: resume refused: %s", room.name, cannot[1])
+            await self._notice(room.name, cannot[0])
             return
         room.state = "starting"
+        log.info("room %s: resuming the session", room.name)
         await self._notice(room.name, "Resuming the session.")
         self._spawn(self._start_session(room))
 
-    async def _stop_session(self, room: Room, why: str) -> None:
+    async def _stop_session(
+        self, room: Room, why: str, cause: Literal["stop", "!stop", "idle"]
+    ) -> None:
         room.state = "stopping"
         try:
             await self.host.stop(room.name)
         except HostError as e:
+            log.warning("room %s: stop: %s", room.name, e)
             await self._notice(room.name, f"The session didn't stop cleanly: {e}")
         room.state = "stopped"
+        log.info("room %s: session stopped (%s)", room.name, cause)
         await self._end(room, f"Stopped the session ({why}). `resume` starts it again.")
 
     async def _died(self, room: Room) -> None:
         room.state = "stopped"
+        log.info("room %s: session died", room.name)
         await self._end(room, "The session ended. `resume` starts it again.")
 
     async def _end(self, room: Room, text: str) -> None:
@@ -473,7 +497,9 @@ class Daemon:
             pending.message_id = message_id
             room.by_message[message_id] = pending.id
 
-    async def _settle(self, room: Room, pid: str, allow: bool, reason: str) -> None:
+    async def _settle(
+        self, room: Room, pid: str, allow: bool, reason: str, by: Literal["reaction", "text"]
+    ) -> None:
         p = room.pending.get(pid)
         if p is None:
             how = room.settled.get(pid)
@@ -501,15 +527,21 @@ class Daemon:
                     )
                     return
                 room.settle(pid, behavior)
+                self._log_settled(room, p, "allowed" if allow else "denied", by)
             case "plan":
                 behavior = "allow" if allow else "deny"
                 room.settle(pid, behavior)
+                self._log_settled(room, p, "allowed" if allow else "denied", by)
                 if allow:
                     await self._allow_plan(room, p)
                 else:
                     frame: Frame = {"type": "verdict", "behavior": "deny"}
                     frame["message"] = reason or "The operator didn't approve the plan."
                     await self._answer_hook(room, p, frame)
+
+    @staticmethod
+    def _log_settled(room: Room, p: Pending, outcome: str, by: str) -> None:
+        log.info("room %s: %s %s %s by %s", room.name, p.kind, p.id, outcome, by)
 
     async def _allow_plan(self, room: Room, p: Pending) -> None:
         """Let the hook go, then take the dialog's option that leaves edits to the room."""
@@ -534,6 +566,7 @@ class Daemon:
                 await asyncio.sleep(0.3)
         except HostError as e:
             log.warning("room %s: plan dialog: %s", room.name, e)
+        log.info("room %s: plan %s left to the terminal: its dialog wasn't found", room.name, p.id)
         await self._notice(
             room.name, f"The plan dialog for `{p.id}` wasn't found; it waits in the terminal."
         )
@@ -557,6 +590,7 @@ class Daemon:
                 str(options[n - 1].get("label", "")) for n in picked
             )
         room.settle(p.id, "answered")
+        self._log_settled(room, p, "answered", "text")
         await self._answer_hook(room, p, {"type": "answer", "answers": answers})
 
     async def _answer_hook(self, room: Room, p: Pending, frame: Frame) -> bool:
@@ -730,6 +764,7 @@ class Daemon:
             await reader.read()  # until the hook goes away, answered or not
         if pid in room.pending:
             room.settle(pid, "withdrawn")
+            log.info("room %s: %s %s left to the terminal: its hook went", room.name, p.kind, pid)
             await self._notice(room.name, f"`{pid}` was settled in the terminal or withdrawn.")
 
     async def _event(self, room: Room, frame: Frame) -> None:
