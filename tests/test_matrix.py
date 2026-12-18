@@ -100,10 +100,10 @@ class Recorder:
     async def lobby(self, text: str) -> None:
         self.calls.append(("lobby", text))
 
-    async def room_message(self, name: str, text: str) -> None:
+    async def room_message(self, name: str, text: str, thread: str | None = None) -> None:
         if self.slow_first and not self.calls:
             await asyncio.sleep(0.1)
-        self.calls.append(("room", name, text))
+        self.calls.append(("room", name, text, thread))
 
     async def reaction(self, name: str, message_id: str, allow: bool) -> None:
         self.calls.append(("reaction", name, message_id, allow))
@@ -269,7 +269,7 @@ async def test_operator_messages_reach_the_core(chat: MatrixChat, server: FakeMa
     }))  # fmt: skip
     assert rec.calls == [
         ("lobby", "new homelab 12"),
-        ("room", "homelab-12", "hello"),
+        ("room", "homelab-12", "hello", None),
         ("reaction", "homelab-12", "$e5", True),
     ]
     assert chat.store.meta["since"] == "b1"
@@ -284,11 +284,46 @@ async def test_what_is_not_passed_on(chat: MatrixChat, server: FakeMatrix, clock
     reply = event("> <@pilot:example.org> Approval?\n\nyes please",
                   extra={"m.relates_to": {"m.in_reply_to": {"event_id": "$e1"}}})  # fmt: skip
     rec = await synced(chat, server, batch(1, {room: [edit, image, old, reply]}))
-    assert rec.calls == [("room", "homelab-12", "yes please")]
+    assert rec.calls == [("room", "homelab-12", "yes please", None)]
     notices = [m["body"] for m in server.messages() if m["room"] == room]
     assert notices[0].startswith("Edits aren't passed on")
     assert notices[1].startswith("Only text")
     assert notices[2].startswith("A message from 60 min ago")
+
+
+def in_thread(root: str) -> dict[str, Any]:
+    """A thread message's relation, as Element sends it."""
+    relates = {"rel_type": "m.thread", "event_id": root, "is_falling_back": True,
+               "m.in_reply_to": {"event_id": root}}  # fmt: skip
+    return {"m.relates_to": relates}
+
+
+async def test_a_thread_message_names_its_thread(chat: MatrixChat, server: FakeMatrix) -> None:
+    lobby, room = "!r2:example.org", "!r3:example.org"
+    rec = await synced(chat, server, batch(1, {
+        lobby: [event("list", extra=in_thread("$lobbyroot"))],
+        room: [event("in the thread", extra=in_thread("$root")), event("in the timeline")],
+    }))  # fmt: skip
+    assert rec.calls == [
+        ("lobby", "list"),
+        ("room", "homelab-12", "in the thread", "$root"),
+        ("room", "homelab-12", "in the timeline", None),
+    ]
+
+
+async def test_say_in_a_thread(chat: MatrixChat, server: FakeMatrix) -> None:
+    await chat.setup()
+    await chat.say(LOBBY, "in the thread", thread="$root")
+    sent = server.messages()[-1]
+    assert sent["msgtype"] == "m.text" and sent["body"] == "in the thread"
+    assert sent["m.relates_to"] == {
+        "rel_type": "m.thread",
+        "event_id": "$root",
+        "is_falling_back": True,
+        "m.in_reply_to": {"event_id": "$root"},
+    }
+    await chat.say(LOBBY, "in the timeline")
+    assert "m.relates_to" not in server.messages()[-1]
 
 
 async def test_a_rooms_events_keep_their_order(chat: MatrixChat, server: FakeMatrix) -> None:
