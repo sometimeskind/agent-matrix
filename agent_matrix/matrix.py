@@ -11,6 +11,8 @@ invited, and only the operator's messages and reactions are passed on.
   the same transaction ID, so a retry never posts twice. One room's sends keep their order.
 - **Push**: replies, approvals and questions are `m.text`; everything else is `m.notice`, which
   Synapse's default rule `.m.rule.suppress_notices` never pushes.
+- **Threads**: a room message's `m.thread` root is passed to the core with it, and the core
+  names it back for the session's replies, which go in that thread. The lobby has none.
 - **Sync**: the operator's events are handled in order within a room, rooms side by side. A
   message older than `max_age` (sent while the daemon was away) is not acted on: the room is
   told to send it again.
@@ -69,7 +71,7 @@ class Handler(Protocol):
 
     async def lobby(self, text: str) -> None: ...
 
-    async def room_message(self, name: str, text: str) -> None: ...
+    async def room_message(self, name: str, text: str, thread: str | None = None) -> None: ...
 
     async def reaction(self, name: str, message_id: str, allow: bool) -> None: ...
 
@@ -249,14 +251,24 @@ class MatrixChat:
 
     # --- Chat -------------------------------------------------------------------------------
 
-    async def say(self, room: str, text: str, *, notice: bool = False) -> str | None:
+    async def say(
+        self, room: str, text: str, *, notice: bool = False, thread: str | None = None
+    ) -> str | None:
         room_id = self._room_id(room)
-        content = {
+        content: dict[str, Any] = {
             "msgtype": "m.notice" if notice else "m.text",
             "body": text,
             "format": "org.matrix.custom.html",
             "formatted_body": render(text),
         }
+        if thread is not None:
+            # `thread` is the thread's root. A client without threads shows a reply to it.
+            content["m.relates_to"] = {
+                "rel_type": "m.thread",
+                "event_id": thread,
+                "is_falling_back": True,
+                "m.in_reply_to": {"event_id": thread},
+            }
         txn = uuid.uuid4().hex
         lock = self._send_locks.setdefault(room_id, asyncio.Lock())
         async with lock:
@@ -383,7 +395,15 @@ class MatrixChat:
         if name == LOBBY:
             await handler.lobby(text)
         else:
-            await handler.room_message(name, text)
+            await handler.room_message(name, text, thread=_thread(relates))
+
+
+def _thread(relates: dict[str, Any]) -> str | None:
+    """The root of the thread a message was written in, or None for the main timeline."""
+    root = relates.get("event_id")
+    if relates.get("rel_type") == "m.thread" and isinstance(root, str):
+        return root
+    return None
 
 
 def _strip_reply_fallback(body: str, relates: dict[str, Any]) -> str:

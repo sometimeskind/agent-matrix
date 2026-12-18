@@ -77,6 +77,7 @@ class Said:
     text: str
     notice: bool
     id: str
+    thread: str | None = None
 
 
 @dataclass
@@ -86,8 +87,10 @@ class FakeChat:
     made: list[str] = field(default_factory=list[str])
     changed: asyncio.Event = field(default_factory=asyncio.Event)
 
-    async def say(self, room: str, text: str, *, notice: bool = False) -> str | None:
-        s = Said(room, text, notice, f"$ev{len(self.said)}")
+    async def say(
+        self, room: str, text: str, *, notice: bool = False, thread: str | None = None
+    ) -> str | None:
+        s = Said(room, text, notice, f"$ev{len(self.said)}", thread)
         self.said.append(s)
         self.changed.set()
         return s.id
@@ -316,6 +319,41 @@ async def test_turn_typing_and_unreplied_turn(rig: Rig) -> None:
     said = await rig.chat.wait(lambda s: s.text == "Done, without reply.")
     assert not said.notice
     assert rig.chat.typing_log == [(ROOM, True), (ROOM, False)]
+
+
+async def test_replies_follow_the_operators_last_thread(rig: Rig) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    await rig.daemon.room_message(ROOM, "in a thread", thread="$root")
+    # The session is told nothing of the thread: the frame is as before.
+    assert await channel.recv() == {"type": "message", "text": "in a thread", "chat_id": ROOM}
+    await channel.send({"type": "reply", "text": "first", "chat_id": ROOM})
+    said = await rig.chat.wait(lambda s: s.text == "first")
+    assert said.thread == "$root" and not said.notice
+    # An approval goes to the main timeline, and `yes <id>` from there moves no thread.
+    said = await permission(rig, channel)
+    assert said.thread is None
+    await rig.daemon.room_message(ROOM, "yes abcde")
+    assert await channel.recv() == ALLOWED
+    await rig.daemon.room_message(ROOM, "!status")
+    assert rig.chat.last().thread is None
+    await channel.send({"type": "reply", "text": "second", "chat_id": ROOM})
+    said = await rig.chat.wait(lambda s: s.text == "second")
+    assert said.thread == "$root"
+    # A turn that ends without a reply posts its last message in the thread too.
+    hook = await rig.hook({"type": "event", "event": "UserPromptSubmit", "session_id": "s"})
+    hook.close()
+    hook = await rig.hook({"type": "event", "event": "Stop", "session_id": "s",
+                           "last_assistant_message": "third"})  # fmt: skip
+    said = await rig.chat.wait(lambda s: s.text == "third")
+    assert said.thread == "$root"
+    hook.close()
+    # A message in the main timeline brings the replies back there.
+    await rig.daemon.room_message(ROOM, "back in the timeline")
+    assert (await channel.recv())["text"] == "back in the timeline"
+    await channel.send({"type": "reply", "text": "fourth", "chat_id": ROOM})
+    said = await rig.chat.wait(lambda s: s.text == "fourth")
+    assert said.thread is None
 
 
 async def test_text_to_a_stopped_session_gets_a_notice(rig: Rig) -> None:
