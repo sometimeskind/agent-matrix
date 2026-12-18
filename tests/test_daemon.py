@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import stat
 import sys
 from collections.abc import AsyncIterator, Callable
@@ -541,6 +542,138 @@ async def test_restart_keeps_sessions_and_forgets_removed_rooms(rig: Rig, clock:
         assert (await channel.recv())["text"] == "still there?"
     finally:
         await daemon.close()
+
+
+# --- the journal ------------------------------------------------------------------------------
+# One INFO line for each thing the daemon does to a room, naming the room and the cause, so a
+# room's history can be read in the journal. Never any message text: rooms are personal data.
+
+
+@dataclass
+class Journal:
+    caplog: pytest.LogCaptureFixture
+
+    def lines(self) -> list[str]:
+        return [
+            r.getMessage()
+            for r in self.caplog.records
+            if r.name == "agent_matrix.daemon" and r.levelno == logging.INFO
+        ]
+
+    def one(self, line: str) -> None:
+        lines = self.lines()
+        assert lines.count(line) == 1, lines
+
+    def holds_none_of(self, *texts: str) -> None:
+        for r in self.caplog.records:
+            for text in texts:
+                assert text not in r.getMessage(), r.getMessage()
+
+
+@pytest.fixture
+def journal(caplog: pytest.LogCaptureFixture) -> Journal:
+    caplog.set_level(logging.INFO, logger="agent_matrix.daemon")
+    return Journal(caplog)
+
+
+async def test_journal_new_and_its_refusals(rig: Rig, journal: Journal) -> None:
+    await rig.new()
+    journal.one(f"room {ROOM}: made for sometimeskind/homelab#12")
+    journal.one(f"room {ROOM}: session started")
+    await rig.daemon.lobby("new homelab 12")
+    journal.one(f"new for sometimeskind/homelab#12 refused: duplicate of room {ROOM}")
+    for n in range(3):
+        await rig.new(f"new homelab {n + 1}")
+    await rig.daemon.lobby("new homelab 5")
+    journal.one("new for sometimeskind/homelab#5 refused: 4 sessions are live")
+    await rig.daemon.lobby("stop homelab-1")
+    journal.one("room homelab-1: session stopped (stop)")
+    rig.host.memory_mb = 1000
+    await rig.daemon.lobby("new homelab 5")
+    journal.one(
+        "new for sometimeskind/homelab#5 refused: 1000 MB available, under the floor of 1536 MB"
+    )
+    await rig.daemon.lobby("new homelab 3 agy")
+    journal.one("new for sometimeskind/homelab#3 refused: harness agy isn't available")
+
+
+async def test_journal_start_failure_resume_and_stop(rig: Rig, journal: Journal) -> None:
+    rig.host.fail_start = "no image localhost/room-session:latest"
+    await rig.new()
+    journal.one(f"room {ROOM}: session start failed: no image localhost/room-session:latest")
+    rig.host.fail_start = None
+    await rig.daemon.room_message(ROOM, "resume")
+    await rig.chat.wait(lambda s: "ready" in s.text)
+    journal.one(f"room {ROOM}: resuming the session")
+    journal.one(f"room {ROOM}: session started")
+    await rig.daemon.room_message(ROOM, "resume")
+    journal.one(f"room {ROOM}: resume refused: the session is running")
+    await rig.daemon.room_message(ROOM, "!stop")
+    journal.one(f"room {ROOM}: session stopped (!stop)")
+    rig.host.memory_mb = 1000
+    await rig.daemon.room_message(ROOM, "resume")
+    journal.one(f"room {ROOM}: resume refused: 1000 MB available, under the floor of 1536 MB")
+
+
+async def test_journal_death_and_idle_stop(rig: Rig, journal: Journal, clock: Clock) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    rig.host.running[ROOM] = False
+    channel.close()
+    await rig.chat.wait(lambda s: "The session ended" in s.text)
+    journal.one(f"room {ROOM}: session died")
+    await rig.new("new homelab 13")
+    clock.now += 25 * 3600
+    await rig.daemon.reconcile()
+    journal.one("room homelab-13: session stopped (idle)")
+
+
+async def test_journal_settled_prompts_hold_no_text(rig: Rig, journal: Journal) -> None:
+    rig.daemon.plan_dialog_wait = 0.3
+    await rig.new()
+    channel = await rig.channel()
+    await rig.daemon.room_message(ROOM, "hello there")
+    assert (await channel.recv())["type"] == "message"
+
+    said = await permission(rig, channel)
+    await rig.daemon.reaction(ROOM, said.id, allow=True)
+    assert await channel.recv() == ALLOWED
+    journal.one(f"room {ROOM}: permission abcde allowed by reaction")
+    await permission(rig, channel, pid="fghij")
+    await rig.daemon.room_message(ROOM, "no fghij")
+    assert (await channel.recv())["behavior"] == "deny"
+    journal.one(f"room {ROOM}: permission fghij denied by text")
+
+    async def opened(frame: Frame, word: str) -> tuple[Peer, Said, str]:
+        before = len(rig.chat.said)
+        hook = await rig.hook(frame)
+        said = await rig.chat.wait(lambda s: word in s.text and s in rig.chat.said[before:])
+        return hook, said, said.text.split("`")[1]
+
+    hook, _, pid = await opened({"type": "question", "questions": QUESTIONS}, "Question")
+    await rig.daemon.room_message(ROOM, "2")
+    assert (await hook.recv())["type"] == "answer"
+    journal.one(f"room {ROOM}: question {pid} answered by text")
+
+    hook, _, pid = await opened({"type": "plan", "plan": "1. do it"}, "Plan")
+    await rig.daemon.room_message(ROOM, f"no {pid} {REASON}")
+    assert (await hook.recv())["behavior"] == "deny"
+    journal.one(f"room {ROOM}: plan {pid} denied by text")
+
+    hook, said, pid = await opened({"type": "plan", "plan": "1. do it"}, "Plan")
+    await rig.daemon.reaction(ROOM, said.id, allow=True)
+    assert (await hook.recv())["behavior"] == "allow"
+    journal.one(f"room {ROOM}: plan {pid} allowed by reaction")
+    journal.one(f"room {ROOM}: plan {pid} left to the terminal: its dialog wasn't found")
+
+    hook, _, pid = await opened({"type": "question", "questions": QUESTIONS}, "Question")
+    hook.close()
+    await rig.chat.wait(lambda s: f"`{pid}` was settled in the terminal" in s.text)
+    journal.one(f"room {ROOM}: question {pid} left to the terminal: its hook went")
+
+    journal.holds_none_of(
+        "hello there", REASON, "do it", "run ls", "ls -la", "Which colour?", "Green", "Blue"
+    )
 
 
 # --- the real clients -------------------------------------------------------------------------
