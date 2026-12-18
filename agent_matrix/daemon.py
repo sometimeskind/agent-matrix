@@ -16,6 +16,9 @@ What the core decides:
 - A plan is allowed with the dialog's keys, since a hook can't allow one (homelab
   docs/pilot/notes/working-room-channel-and-hooks.md), and denied through the hook with the
   operator's reason.
+- The session's replies go in the thread of the operator's latest message to it, until one
+  comes in the main timeline. Approvals, questions, plans and notices stay in the main
+  timeline. The session is told nothing of threads.
 - A session that dies is noticed (its channel goes and the host says it isn't alive), and
   `resume` starts it again. One with no message for the idle limit is stopped.
 - A restart of the daemon stops no session: the room map comes back from the volume and the
@@ -68,8 +71,11 @@ MAX_MOVES = 6
 class Chat(Protocol):
     """The chat side. `room` is a room's name or LOBBY."""
 
-    async def say(self, room: str, text: str, *, notice: bool = False) -> str | None:
-        """Post text; a notice pushes nothing. Returns the message's ID, for reactions."""
+    async def say(
+        self, room: str, text: str, *, notice: bool = False, thread: str | None = None
+    ) -> str | None:
+        """Post text; a notice pushes nothing. `thread` is a thread the chat side named in
+        `room_message`, None for the main timeline. Returns the message's ID, for reactions."""
         ...
 
     async def typing(self, room: str, on: bool) -> None: ...
@@ -106,6 +112,10 @@ class Room:
     by_message: dict[str, str] = field(default_factory=dict[str, str])
     in_turn: bool = False
     replied: bool = False
+    # The thread of the operator's latest message to the session, where its replies go; None
+    # for the main timeline. Kept in memory only: after a restart, replies go to the main
+    # timeline until the next message.
+    thread: str | None = None
 
     @property
     def name(self) -> str:
@@ -235,8 +245,10 @@ class Daemon:
                     await self._stop_session(room, "on `stop` in the lobby", "stop")
                     await self._notice(LOBBY, f"Stopped `{name}`.")
 
-    async def room_message(self, name: str, text: str) -> None:
-        """A message from the operator in a room."""
+    async def room_message(self, name: str, text: str, thread: str | None = None) -> None:
+        """A message from the operator in a room; `thread` is the thread it was written in, None
+        for the main timeline. Only a message passed on to the session moves its replies there:
+        a command, `yes <id>` or a question's numbers work from anywhere and move nothing."""
         room = self.rooms.get(name)
         if room is None:
             log.warning("message for unknown room %s", name)
@@ -266,7 +278,7 @@ class Daemon:
                     return
             case grammar.Text():
                 pass
-        await self._to_session(room, text)
+        await self._to_session(room, text, thread)
 
     async def reaction(self, name: str, message_id: str, allow: bool) -> None:
         """👍 (allow) or 👎 from the operator on one of the daemon's messages in a room."""
@@ -468,7 +480,7 @@ class Daemon:
 
     # --- messages and prompts ---------------------------------------------------------------
 
-    async def _to_session(self, room: Room, text: str) -> None:
+    async def _to_session(self, room: Room, text: str, thread: str | None) -> None:
         if room.state == "stopped":
             await self._notice(room.name, "The session is stopped. `resume` starts it again.")
             return
@@ -481,6 +493,7 @@ class Daemon:
         if not await self._write(room.channel, frame):
             await self._notice(room.name, "The session's channel dropped; nothing was sent.")
             return
+        room.thread = thread
         room.record.last_message = self.clock()
         self.store.touch(room.name, room.record.last_message)
 
@@ -721,7 +734,7 @@ class Daemon:
                     room.replied = True
                     room.record.last_message = self.clock()
                     self.store.touch(room.name, room.record.last_message)
-                    await self._say(room.name, text)
+                    await self._say(room.name, text, thread=room.thread)
             case "permission_request":
                 await self._permission_request(room, frame)
             case other:
@@ -779,7 +792,7 @@ class Daemon:
                 if not room.replied and isinstance(last, str) and last.strip():
                     room.record.last_message = self.clock()
                     self.store.touch(room.name, room.record.last_message)
-                    await self._say(room.name, last)
+                    await self._say(room.name, last, thread=room.thread)
             case "SessionStart":
                 source = frame.get("source")
                 if source in ("compact", "clear"):
@@ -801,9 +814,11 @@ class Daemon:
             return False
         return True
 
-    async def _say(self, room: str, text: str, *, notice: bool = False) -> str | None:
+    async def _say(
+        self, room: str, text: str, *, notice: bool = False, thread: str | None = None
+    ) -> str | None:
         try:
-            return await self.chat.say(room, text, notice=notice)
+            return await self.chat.say(room, text, notice=notice, thread=thread)
         except Exception:
             log.exception("room %s: not sent", room)
             return None
