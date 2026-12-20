@@ -35,6 +35,7 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 - A permission's answer that doesn't reach the channel leaves it open. A replayed request that was settled gets its answer again, not a new message.
 - A plan is allowed by the dialog's keys, read from the screen (`Yes, manually approve edits`), and denied through the hook with the operator's reason.
 - A turn's typing indicator runs from `UserPromptSubmit` to `Stop`. A turn that ends without a `reply` posts its last message.
+- **Threads** (homelab#4062): the session's replies, and a turn's unreplied last message, go in the thread of the operator's latest message to the session, until the operator sends it one in the main timeline. Approvals, questions, plans and notices stay in the main timeline. A command, `yes <id>` / `no <id>`, a question's numbers and a reaction work from anywhere and don't move the replies. The session is told nothing of threads, and the protocol is unchanged. The thread is kept in memory only: after a daemon restart, replies go to the main timeline until the next message.
 - At most four live sessions; no `new` or `resume` under 1536 MB available; a session with no message for 24 hours is stopped. A second `new` for one repo and issue is refused with the existing room's name.
 - A session that dies is noticed (its channel goes, and the host says it isn't alive, after 15 s), and `resume` starts it again.
 - A daemon restart stops no session. The map comes back from `state.json` and the host's list, the channels reconnect and replay their open approvals. A question or a plan open at the restart falls back to the terminal: its hook's connection ends with the old daemon.
@@ -51,6 +52,7 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
   - a message older than 30 minutes, sent while the daemon was away.
 
   Each gets a notice. A reply's quoted fallback is stripped.
+- **Threads:** a room message's `m.thread` root is passed to the core with it. A reply posted in a thread carries an `m.thread` relation to that root, with the root as its reply fallback (`is_falling_back`) for clients without threads. The lobby's threads are ignored: its notices go to its main timeline.
 - **Push:** replies, approvals and questions go out as `m.text`. Everything else is an `m.notice`, which Synapse's default `.m.rule.suppress_notices` doesn't push.
 - **Matrix down:** a send is retried with backoff for up to an hour under one transaction ID, so a retry never posts twice. One room's sends keep their order. Sync resumes from the last batch kept in `state.json`. The first sync acts on no backlog.
 - **Typing** is refreshed every 20 s through a turn, for at most three hours.
