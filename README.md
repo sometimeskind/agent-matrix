@@ -25,7 +25,7 @@ The core takes the operator's lobby messages, room messages and reactions from t
 
 A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-matrix` (a `subPath` of the daemon's volume). The daemon's mounts never change, so a room made while it runs needs no restart. A room can't change its token or plant a symlink there, and it can't see another room's directory. A missing directory fails the pod's start, so the daemon makes it before it starts the session. Tried on pilot on 2026-12-17 (podman 6.2.1, SELinux enforcing): a room at another MCS level read its token and connected, and couldn't write.
 
-**The lobby** takes `new <repo> [issue] [harness]`, `list` and `stop <room>` (`grammar.py`). A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue.
+**The lobby** takes `new <repo> [issue] [harness]`, `list`, `stop <room>` and `join <room>` (`grammar.py`). A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue. `join` invites the operator, and only the operator, back into a room of the map they left (homelab#4050); the session isn't touched.
 
 **A room** takes `!status`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]` and a question's numbers. Anything else goes to the session.
 
@@ -37,6 +37,7 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 - A turn's typing indicator runs from `UserPromptSubmit` to `Stop`. A turn that ends without a `reply` posts its last message.
 - **Threads** (homelab#4062): the session's replies, and a turn's unreplied last message, go in the thread of the operator's latest message to the session, until the operator sends it one in the main timeline. Approvals, questions, plans and notices stay in the main timeline. A command, `yes <id>` / `no <id>`, a question's numbers and a reaction work from anywhere and don't move the replies. The session is told nothing of threads, and the protocol is unchanged. The thread is kept in memory only: after a daemon restart, replies go to the main timeline until the next message.
 - At most four live sessions; no `new` or `resume` under 1536 MB available; a session with no message for 24 hours is stopped. A second `new` for one repo and issue is refused with the existing room's name.
+- A `new` first asks the host whether a room could clone the repo (`room-session check-repo`, homelab#4048). "Not found" and "could not check" each get their own notice in the lobby, and neither makes a room, a record or a volume.
 - A session that dies is noticed (its channel goes, and the host says it isn't alive, after 15 s), and `resume` starts it again.
 - A daemon restart stops no session. The map comes back from `state.json` and the host's list, the channels reconnect and replay their open approvals. A question or a plan open at the restart falls back to the terminal: its hook's connection ends with the old daemon.
 

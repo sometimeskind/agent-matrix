@@ -7,9 +7,10 @@ the daemon's volume, where the room's channel and hooks connect (`agent_matrix.p
 
 What the core decides:
 
-- The lobby's grammar: `new`, `list`, `stop`. A second `new` for one repo and issue is
+- The lobby's grammar: `new`, `list`, `stop`, `join`. A second `new` for one repo and issue is
   refused with the existing room's name. No `new` or `resume` past the live-session limit or
-  under the memory floor.
+  under the memory floor. A `new` for a repo that isn't found, or can't be checked, makes
+  nothing.
 - An approval, a question or a plan gets an ID and a message in the room. The first answer
   counts; a later one gets a notice. Nothing is ever settled on a timeout or by anyone but the
   operator (the chat side passes on the operator's messages only).
@@ -44,7 +45,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from agent_matrix import grammar
-from agent_matrix.host import HostError, SessionHost
+from agent_matrix.host import HostError, RepoNotFound, SessionHost
 from agent_matrix.protocol import MAX_FRAME, VERSION, Frame, ProtocolError, decode, encode
 from agent_matrix.store import RoomRecord, Store, StoreError
 
@@ -82,6 +83,11 @@ class Chat(Protocol):
 
     async def make_room(self, record: RoomRecord) -> None:
         """Make the room's chat room and invite the operator."""
+        ...
+
+    async def invite(self, room: str) -> bool:
+        """Invite the operator, and nobody else, to a room's chat room again. False when they
+        are in it already."""
         ...
 
 
@@ -244,6 +250,8 @@ class Daemon:
                 else:
                     await self._stop_session(room, "on `stop` in the lobby", "stop")
                     await self._notice(LOBBY, f"Stopped `{name}`.")
+            case grammar.Join(room=name):
+                await self._join(name)
 
     async def room_message(self, name: str, text: str, thread: str | None = None) -> None:
         """A message from the operator in a room; `thread` is the thread it was written in, None
@@ -331,6 +339,18 @@ class Daemon:
             log.info("new for %s refused: %s", what, cannot[1])
             await self._notice(LOBBY, cannot[0])
             return
+        # Before anything is made: a room whose clone fails would die at once, and again on
+        # every `resume` (homelab#4048).
+        try:
+            await self.host.check_repo(cmd.repo)
+        except RepoNotFound:
+            log.info("new for %s refused: repo not found", what)
+            await self._notice(LOBBY, f"No room made: repo {cmd.repo} not found.")
+            return
+        except HostError as e:
+            log.info("new for %s refused: repo not checked: %s", what, e)
+            await self._notice(LOBBY, f"No room made: {e}")
+            return
         try:
             name = await self._free_name(cmd)
             record = RoomRecord(
@@ -357,6 +377,23 @@ class Daemon:
         log.info("room %s: made for %s", name, what)
         await self._notice(LOBBY, f"Made `{name}` for {self._what(room)}; its session is starting.")
         self._spawn(self._start_session(room))
+
+    async def _join(self, name: str) -> None:
+        """Whatever the session's state, which this doesn't touch."""
+        if name not in self.rooms:
+            await self._notice(LOBBY, f"No room `{name}`.")
+            return
+        try:
+            invited = await self.chat.invite(name)
+        except Exception as e:
+            log.exception("room %s: operator not invited", name)
+            await self._notice(LOBBY, f"Couldn't invite you to `{name}`: {e}")
+            return
+        if not invited:
+            await self._notice(LOBBY, f"You're already in `{name}`.")
+            return
+        log.info("room %s: operator invited on `join`", name)
+        await self._notice(LOBBY, f"Invited you to `{name}`.")
 
     async def _free_name(self, cmd: grammar.New) -> str:
         taken = set(self.rooms) | set(await self.host.list())

@@ -6,6 +6,7 @@ Lobby:
     new <repo> [issue] [harness]    make a room and start its session
     list                            the rooms and their state
     stop <room>                     stop a room's session
+    join <room>                     invite the operator back into a room they left
 
 Room:
     !status                         what the daemon knows of the session
@@ -29,7 +30,8 @@ LOBBY_HELP = (
     "- `new <repo> [issue] [harness]`: a room and its session (repo `homelab` or `owner/name`, "
     "harness `claude`)\n"
     "- `list`: the rooms\n"
-    "- `stop <room>`: stop a room's session"
+    "- `stop <room>`: stop a room's session\n"
+    "- `join <room>`: get back into a room you left"
 )
 
 ROOM_HELP = (
@@ -40,7 +42,8 @@ ROOM_HELP = (
 # room-session's rule for a room name (ucore/rooms/room-session.py in homelab).
 ROOM_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")
 MAX_ROOM = 40
-_REPO_RE = re.compile(r"^(?:([A-Za-z0-9_.-]+)/)?([A-Za-z0-9_.-]+)$")
+# GitHub's owner/name; no name is only dots, since it goes into a URL's path.
+_REPO_RE = re.compile(r"^(?:([A-Za-z0-9][A-Za-z0-9_-]*)/)?(?!\.{1,2}$)([A-Za-z0-9_.-]+)$")
 _ISSUE_RE = re.compile(r"^#?(\d{1,7})$")
 # Claude Code's permission request IDs are five lowercase letters; the daemon's own are too.
 ID_RE = re.compile(r"^[a-z]{5}$")
@@ -67,7 +70,12 @@ class Stop:
     room: str
 
 
-LobbyCommand = New | List | Stop
+@dataclass(frozen=True)
+class Join:
+    room: str
+
+
+LobbyCommand = New | List | Stop | Join
 
 
 def parse_lobby(text: str) -> LobbyCommand:
@@ -77,10 +85,10 @@ def parse_lobby(text: str) -> LobbyCommand:
     verb, args = words[0].lower(), words[1:]
     if verb == "list" and not args:
         return List()
-    if verb == "stop" and len(args) == 1:
+    if verb in ("stop", "join") and len(args) == 1:
         if not ROOM_RE.match(args[0]):
             raise GrammarError(f"`{args[0]}` is not a room name.")
-        return Stop(args[0])
+        return Stop(args[0]) if verb == "stop" else Join(args[0])
     if verb == "new" and 1 <= len(args) <= 3:
         return _parse_new(args)
     raise GrammarError(LOBBY_HELP)

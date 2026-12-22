@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from agent_matrix.daemon import LOBBY, Daemon
-from agent_matrix.host import HostError, HostRoom, RoomSessionHost
+from agent_matrix.host import HostError, HostRoom, RepoNotFound, RoomSessionHost
 from agent_matrix.protocol import (
     ENV_ROOM,
     ENV_SOCKET,
@@ -42,6 +42,12 @@ class FakeHost:
     memory_mb: int = 4000
     fail_start: str | None = None
     screens: list[str] = field(default_factory=list[str])
+    repo_problem: HostError | None = None
+
+    async def check_repo(self, repo: str) -> None:
+        self.calls.append(("check_repo", repo))
+        if self.repo_problem:
+            raise self.repo_problem
 
     async def start(self, room: str, repo: str, harness: str, issue: int | None) -> None:
         self.calls.append(("start", room, repo, harness, "" if issue is None else str(issue)))
@@ -85,6 +91,9 @@ class FakeChat:
     said: list[Said] = field(default_factory=list[Said])
     typing_log: list[tuple[str, bool]] = field(default_factory=list[tuple[str, bool]])
     made: list[str] = field(default_factory=list[str])
+    joined: set[str] = field(default_factory=set[str])
+    invites: list[str] = field(default_factory=list[str])
+    fail_invite: str | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def say(
@@ -100,6 +109,15 @@ class FakeChat:
 
     async def make_room(self, record: RoomRecord) -> None:
         self.made.append(record.name)
+        self.joined.add(record.name)
+
+    async def invite(self, room: str) -> bool:
+        if self.fail_invite:
+            raise RuntimeError(self.fail_invite)
+        if room in self.joined:
+            return False
+        self.invites.append(room)
+        return True
 
     async def wait(self, pred: Callable[[Said], bool], timeout: float = 5.0) -> Said:
         async with asyncio.timeout(timeout):
@@ -238,6 +256,54 @@ async def test_room_session_host_passes_the_issue(
     ]
 
 
+@pytest.mark.parametrize(
+    ("problem", "said"),
+    [
+        (RepoNotFound("gone"), "No room made: repo sometimeskind/homelab-12 not found."),
+        (HostError("could not check it"), "No room made: could not check it"),
+    ],
+)
+async def test_new_for_a_repo_that_cant_be_cloned_makes_nothing(
+    rig: Rig, problem: HostError, said: str
+) -> None:
+    rig.host.repo_problem = problem
+    await rig.daemon.lobby("new homelab-12")
+    assert [(s.room, s.text, s.notice) for s in rig.chat.said] == [(LOBBY, said, True)]
+    assert rig.host.calls == [("check_repo", "sometimeskind/homelab-12")]
+    assert rig.chat.made == [] and rig.daemon.rooms == {}
+    assert Store.load(rig.store.root).rooms == {}
+    assert list(rig.store.root.glob("rooms/*")) == []
+
+
+async def test_new_past_a_limit_checks_no_repo(rig: Rig) -> None:
+    rig.host.memory_mb = 1000
+    await rig.daemon.lobby("new homelab 5")
+    assert rig.host.calls == []
+
+
+@pytest.mark.parametrize(
+    ("code", "error"), [(0, None), (4, RepoNotFound), (1, HostError), (2, HostError)]
+)
+async def test_room_session_host_checks_the_repo(
+    tmp_path: Path, code: int, error: type[HostError] | None
+) -> None:
+    argv = tmp_path / "argv"
+    fake = tmp_path / "room-session"
+    fake.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {argv}\necho 'room-session: why' >&2\nexit {code}\n"
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    host = RoomSessionHost(command=str(fake))
+    if error is None:
+        await host.check_repo("o/r")
+    else:
+        with pytest.raises(HostError, match="room-session: why") as raised:
+            await host.check_repo("o/r")
+        # Only exit 4 is a definite "not found".
+        assert type(raised.value) is error
+    assert argv.read_text().splitlines() == ["check-repo", "o/r"]
+
+
 async def test_live_limit_and_memory_floor(rig: Rig) -> None:
     for n in range(4):
         await rig.new(f"new homelab {n + 1}")
@@ -274,6 +340,43 @@ async def test_list(rig: Rig) -> None:
     await rig.new()
     await rig.daemon.lobby("list")
     assert "`homelab-12`: running, sometimeskind/homelab#12" in rig.chat.last(LOBBY).text
+
+
+@pytest.mark.parametrize("state", ["running", "stopped"])
+async def test_join_invites_back_to_a_room_left(rig: Rig, state: str) -> None:
+    await rig.new()
+    if state == "stopped":
+        await rig.daemon.lobby(f"stop {ROOM}")
+    rig.chat.joined.clear()  # the operator left
+    calls = list(rig.host.calls)
+    await rig.daemon.lobby(f"join {ROOM}")
+    assert rig.chat.invites == [ROOM]
+    assert rig.chat.last(LOBBY).text == f"Invited you to `{ROOM}`."
+    # The session is as it was.
+    assert rig.host.calls == calls and rig.daemon.rooms[ROOM].state == state
+
+
+async def test_join_a_room_the_operator_is_in(rig: Rig) -> None:
+    await rig.new()
+    await rig.daemon.lobby(f"join {ROOM}")
+    assert rig.chat.last(LOBBY).text == f"You're already in `{ROOM}`."
+    assert rig.chat.invites == []
+
+
+@pytest.mark.parametrize("name", ["homelab-99", LOBBY])
+async def test_join_takes_rooms_in_the_map_only(rig: Rig, name: str) -> None:
+    await rig.new()
+    rig.chat.joined.clear()
+    await rig.daemon.lobby(f"join {name}")
+    assert rig.chat.last(LOBBY).text == f"No room `{name}`."
+    assert rig.chat.invites == []
+
+
+async def test_join_that_fails_says_so(rig: Rig) -> None:
+    await rig.new()
+    rig.chat.fail_invite = "403 no"
+    await rig.daemon.lobby(f"join {ROOM}")
+    assert rig.chat.last(LOBBY).text == f"Couldn't invite you to `{ROOM}`: 403 no"
 
 
 # --- identity ---------------------------------------------------------------------------------

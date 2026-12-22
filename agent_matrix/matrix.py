@@ -201,7 +201,10 @@ class MatrixChat:
             )
             self.store.meta["lobby"] = room_id
             self.store.save()
-            await self.say(LOBBY, "The lobby takes `new <repo> [issue]`, `list` and `stop <room>`.")
+            await self.say(
+                LOBBY,
+                "The lobby takes `new <repo> [issue]`, `list`, `stop <room>` and `join <room>`.",
+            )
 
     async def _make_in_space(self, name: str, topic: str) -> str:
         space = self.store.meta["space"]
@@ -231,6 +234,15 @@ class MatrixChat:
         room_id = await self._make_in_space(record.name, topic)
         self.store.meta[f"room:{record.name}:matrix"] = room_id
         self.store.save()
+
+    async def invite(self, room: str) -> bool:
+        path = f"/rooms/{quote(self._room_id(room))}"
+        operator = self.config.operator
+        member = await self.request("GET", f"{path}/state/m.room.member/{quote(operator)}")
+        if member.get("membership") == "join":
+            return False
+        await self.request("POST", f"{path}/invite", {"user_id": operator})
+        return True
 
     def _room_id(self, room: str) -> str:
         key = "lobby" if room == LOBBY else f"room:{room}:matrix"
