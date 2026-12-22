@@ -1,0 +1,10 @@
+# Accepted findings: an `id`, a `statement` with the reason, and an `expired_at` when the
+# acceptance should be looked at again. Scope with `purls` or `paths` where it fits one package.
+vulnerabilities:
+  - id: CVE-2025-47273
+    purls:
+      - pkg:pypi/setuptools@70.3.0
+    statement: >-
+      Not reachable. Setuptools is not installed: pip bundles only pkg_resources from 70.3.0, and
+      the flaw is in setuptools' package_index module, which pip does not ship.
+    expired_at: 2027-06-22
