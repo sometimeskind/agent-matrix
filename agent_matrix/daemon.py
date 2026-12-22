@@ -9,7 +9,8 @@ What the core decides:
 
 - The lobby's grammar: `new`, `list`, `stop`. A second `new` for one repo and issue is
   refused with the existing room's name. No `new` or `resume` past the live-session limit or
-  under the memory floor.
+  under the memory floor. A `new` for a repo that isn't found, or can't be checked, makes
+  nothing.
 - An approval, a question or a plan gets an ID and a message in the room. The first answer
   counts; a later one gets a notice. Nothing is ever settled on a timeout or by anyone but the
   operator (the chat side passes on the operator's messages only).
@@ -44,7 +45,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from agent_matrix import grammar
-from agent_matrix.host import HostError, SessionHost
+from agent_matrix.host import HostError, RepoNotFound, SessionHost
 from agent_matrix.protocol import MAX_FRAME, VERSION, Frame, ProtocolError, decode, encode
 from agent_matrix.store import RoomRecord, Store, StoreError
 
@@ -330,6 +331,18 @@ class Daemon:
         if cannot is not None:
             log.info("new for %s refused: %s", what, cannot[1])
             await self._notice(LOBBY, cannot[0])
+            return
+        # Before anything is made: a room whose clone fails would die at once, and again on
+        # every `resume` (homelab#4048).
+        try:
+            await self.host.check_repo(cmd.repo)
+        except RepoNotFound:
+            log.info("new for %s refused: repo not found", what)
+            await self._notice(LOBBY, f"No room made: repo {cmd.repo} not found.")
+            return
+        except HostError as e:
+            log.info("new for %s refused: repo not checked: %s", what, e)
+            await self._notice(LOBBY, f"No room made: {e}")
             return
         try:
             name = await self._free_name(cmd)

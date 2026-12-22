@@ -40,7 +40,8 @@ ROOM_HELP = (
 # room-session's rule for a room name (ucore/rooms/room-session.py in homelab).
 ROOM_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")
 MAX_ROOM = 40
-_REPO_RE = re.compile(r"^(?:([A-Za-z0-9_.-]+)/)?([A-Za-z0-9_.-]+)$")
+# GitHub's owner/name; no name is only dots, since it goes into a URL's path.
+_REPO_RE = re.compile(r"^(?:([A-Za-z0-9][A-Za-z0-9_-]*)/)?(?!\.{1,2}$)([A-Za-z0-9_.-]+)$")
 _ISSUE_RE = re.compile(r"^#?(\d{1,7})$")
 # Claude Code's permission request IDs are five lowercase letters; the daemon's own are too.
 ID_RE = re.compile(r"^[a-z]{5}$")

@@ -30,7 +30,8 @@ def test_lobby_grammar(text: str, expected: g.LobbyCommand) -> None:
 @pytest.mark.parametrize(
     "text",
     ["", "hello", "new", "new a/b/c", "new homelab twelve", "new homelab agy 3", "stop ../x",
-     "list all", "new homelab 1 2"],
+     "list all", "new homelab 1 2", "new ..", "new ../x", "new a/..", "new a/$(id)", "new a;b",
+     "new -a/b", "new https://x:y@h/a"],
 )  # fmt: skip
 def test_lobby_grammar_refuses(text: str) -> None:
     with pytest.raises(g.GrammarError):

@@ -15,10 +15,18 @@ from typing import Any, Protocol
 
 START_TIMEOUT = 300.0
 CALL_TIMEOUT = 30.0
+# room-session ends its own check after 40 s at the latest.
+CHECK_TIMEOUT = 60.0
+# room-session's exit code for a repo GitHub says isn't there; 1 is a check that failed.
+NOT_FOUND_EXIT = 4
 
 
 class HostError(Exception):
     """A call failed; the message is the host's own, fit to show in the room."""
+
+
+class RepoNotFound(HostError):
+    """The repo doesn't exist, or the rooms' GitHub login can't see it."""
 
 
 @dataclass(frozen=True)
@@ -29,6 +37,11 @@ class HostRoom:
 
 
 class SessionHost(Protocol):
+    async def check_repo(self, repo: str) -> None:
+        """Return if a room could clone the repo. RepoNotFound if it is definitely not there,
+        any other HostError if that could not be found out."""
+        ...
+
     async def start(self, room: str, repo: str, harness: str, issue: int | None) -> None: ...
 
     async def stop(self, room: str) -> None: ...
@@ -78,6 +91,13 @@ class RoomSessionHost:
         if code != 0:
             raise HostError(err.strip() or out.strip() or f"room-session {args[0]}: exit {code}")
         return out
+
+    async def check_repo(self, repo: str) -> None:
+        code, out, err = await self._run("check-repo", repo, timeout=CHECK_TIMEOUT)
+        if code == 0:
+            return
+        what = err.strip() or out.strip() or f"room-session check-repo: exit {code}"
+        raise RepoNotFound(what) if code == NOT_FOUND_EXIT else HostError(what)
 
     async def start(self, room: str, repo: str, harness: str, issue: int | None) -> None:
         # The issue reaches the session's prompt (homelab's room-entry), so a room made for one

@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from agent_matrix.daemon import LOBBY, Daemon
-from agent_matrix.host import HostError, HostRoom, RoomSessionHost
+from agent_matrix.host import HostError, HostRoom, RepoNotFound, RoomSessionHost
 from agent_matrix.protocol import (
     ENV_ROOM,
     ENV_SOCKET,
@@ -42,6 +42,12 @@ class FakeHost:
     memory_mb: int = 4000
     fail_start: str | None = None
     screens: list[str] = field(default_factory=list[str])
+    repo_problem: HostError | None = None
+
+    async def check_repo(self, repo: str) -> None:
+        self.calls.append(("check_repo", repo))
+        if self.repo_problem:
+            raise self.repo_problem
 
     async def start(self, room: str, repo: str, harness: str, issue: int | None) -> None:
         self.calls.append(("start", room, repo, harness, "" if issue is None else str(issue)))
@@ -236,6 +242,54 @@ async def test_room_session_host_passes_the_issue(
         "claude",
         *tail,
     ]
+
+
+@pytest.mark.parametrize(
+    ("problem", "said"),
+    [
+        (RepoNotFound("gone"), "No room made: repo sometimeskind/homelab-12 not found."),
+        (HostError("could not check it"), "No room made: could not check it"),
+    ],
+)
+async def test_new_for_a_repo_that_cant_be_cloned_makes_nothing(
+    rig: Rig, problem: HostError, said: str
+) -> None:
+    rig.host.repo_problem = problem
+    await rig.daemon.lobby("new homelab-12")
+    assert [(s.room, s.text, s.notice) for s in rig.chat.said] == [(LOBBY, said, True)]
+    assert rig.host.calls == [("check_repo", "sometimeskind/homelab-12")]
+    assert rig.chat.made == [] and rig.daemon.rooms == {}
+    assert Store.load(rig.store.root).rooms == {}
+    assert list(rig.store.root.glob("rooms/*")) == []
+
+
+async def test_new_past_a_limit_checks_no_repo(rig: Rig) -> None:
+    rig.host.memory_mb = 1000
+    await rig.daemon.lobby("new homelab 5")
+    assert rig.host.calls == []
+
+
+@pytest.mark.parametrize(
+    ("code", "error"), [(0, None), (4, RepoNotFound), (1, HostError), (2, HostError)]
+)
+async def test_room_session_host_checks_the_repo(
+    tmp_path: Path, code: int, error: type[HostError] | None
+) -> None:
+    argv = tmp_path / "argv"
+    fake = tmp_path / "room-session"
+    fake.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {argv}\necho 'room-session: why' >&2\nexit {code}\n"
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    host = RoomSessionHost(command=str(fake))
+    if error is None:
+        await host.check_repo("o/r")
+    else:
+        with pytest.raises(HostError, match="room-session: why") as raised:
+            await host.check_repo("o/r")
+        # Only exit 4 is a definite "not found".
+        assert type(raised.value) is error
+    assert argv.read_text().splitlines() == ["check-repo", "o/r"]
 
 
 async def test_live_limit_and_memory_floor(rig: Rig) -> None:
