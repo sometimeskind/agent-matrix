@@ -6,6 +6,7 @@ Lobby:
     new <repo> [issue] [harness]    make a room and start its session
     list                            the rooms and their state
     stop <room>                     stop a room's session
+    join <room>                     invite the operator back into a room they left
 
 Room:
     !status                         what the daemon knows of the session
@@ -29,7 +30,8 @@ LOBBY_HELP = (
     "- `new <repo> [issue] [harness]`: a room and its session (repo `homelab` or `owner/name`, "
     "harness `claude`)\n"
     "- `list`: the rooms\n"
-    "- `stop <room>`: stop a room's session"
+    "- `stop <room>`: stop a room's session\n"
+    "- `join <room>`: get back into a room you left"
 )
 
 ROOM_HELP = (
@@ -68,7 +70,12 @@ class Stop:
     room: str
 
 
-LobbyCommand = New | List | Stop
+@dataclass(frozen=True)
+class Join:
+    room: str
+
+
+LobbyCommand = New | List | Stop | Join
 
 
 def parse_lobby(text: str) -> LobbyCommand:
@@ -78,10 +85,10 @@ def parse_lobby(text: str) -> LobbyCommand:
     verb, args = words[0].lower(), words[1:]
     if verb == "list" and not args:
         return List()
-    if verb == "stop" and len(args) == 1:
+    if verb in ("stop", "join") and len(args) == 1:
         if not ROOM_RE.match(args[0]):
             raise GrammarError(f"`{args[0]}` is not a room name.")
-        return Stop(args[0])
+        return Stop(args[0]) if verb == "stop" else Join(args[0])
     if verb == "new" and 1 <= len(args) <= 3:
         return _parse_new(args)
     raise GrammarError(LOBBY_HELP)

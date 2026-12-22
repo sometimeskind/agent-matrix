@@ -25,7 +25,7 @@ The core takes the operator's lobby messages, room messages and reactions from t
 
 A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-matrix` (a `subPath` of the daemon's volume). The daemon's mounts never change, so a room made while it runs needs no restart. A room can't change its token or plant a symlink there, and it can't see another room's directory. A missing directory fails the pod's start, so the daemon makes it before it starts the session. Tried on pilot on 2026-12-17 (podman 6.2.1, SELinux enforcing): a room at another MCS level read its token and connected, and couldn't write.
 
-**The lobby** takes `new <repo> [issue] [harness]`, `list` and `stop <room>` (`grammar.py`). A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue.
+**The lobby** takes `new <repo> [issue] [harness]`, `list`, `stop <room>` and `join <room>` (`grammar.py`). A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue. `join` invites the operator, and only the operator, back into a room of the map they left (homelab#4050); the session isn't touched.
 
 **A room** takes `!status`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]` and a question's numbers. Anything else goes to the session.
 

@@ -39,6 +39,7 @@ class FakeMatrix:
     fail: list[int | str] = field(default_factory=list[int | str])
     rooms: int = 0
     events: dict[str, str] = field(default_factory=dict[str, str])  # txn -> event id
+    membership: str = "join"  # the operator's, in every room
 
     def sent(self, kind: str = "send") -> list[Request]:
         return [r for r in self.requests if f"/{kind}/" in r.path]
@@ -78,6 +79,8 @@ class FakeMatrix:
                 return httpx2.Response(400, json={"errcode": "M_UNKNOWN", "error": error})
             self.rooms += 1
             return httpx2.Response(200, json={"room_id": f"!r{self.rooms}:example.org"})
+        if "/state/m.room.member/" in path:
+            return httpx2.Response(200, json={"membership": self.membership})
         if "/send/" in path:
             txn = path.rsplit("/", 1)[1]
             event = self.events.setdefault(txn, f"$e{len(self.events)}")
@@ -191,6 +194,23 @@ async def test_make_room_is_in_the_space(chat: MatrixChat, server: FakeMatrix) -
     assert made.body["topic"] == "Working room for sometimeskind/homelab#12 (claude)"
     assert made.body["power_level_content_override"]["users"] == {OPERATOR: 100}
     assert chat.store.meta["room:homelab-12:matrix"] == "!r3:example.org"
+
+
+async def test_invite_brings_only_the_operator_back(chat: MatrixChat, server: FakeMatrix) -> None:
+    await chat.setup()
+    await chat.make_room(RoomRecord("homelab-12", "sometimeskind/homelab", 12, "claude"))
+    n = len(server.requests)
+    assert await chat.invite("homelab-12") is False  # still in it
+    server.membership = "leave"
+    assert await chat.invite("homelab-12") is True
+    member = f"/rooms/!r3:example.org/state/m.room.member/{OPERATOR}"
+    assert [(r.method, r.path, r.body) for r in server.requests[n:]] == [
+        ("GET", member, {}),
+        ("GET", member, {}),
+        ("POST", "/rooms/!r3:example.org/invite", {"user_id": OPERATOR}),
+    ]
+    with pytest.raises(MatrixError, match="no Matrix room"):
+        await chat.invite("homelab-99")
 
 
 # --- sends ------------------------------------------------------------------------------------

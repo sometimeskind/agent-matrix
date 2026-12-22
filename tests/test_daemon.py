@@ -91,6 +91,9 @@ class FakeChat:
     said: list[Said] = field(default_factory=list[Said])
     typing_log: list[tuple[str, bool]] = field(default_factory=list[tuple[str, bool]])
     made: list[str] = field(default_factory=list[str])
+    joined: set[str] = field(default_factory=set[str])
+    invites: list[str] = field(default_factory=list[str])
+    fail_invite: str | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def say(
@@ -106,6 +109,15 @@ class FakeChat:
 
     async def make_room(self, record: RoomRecord) -> None:
         self.made.append(record.name)
+        self.joined.add(record.name)
+
+    async def invite(self, room: str) -> bool:
+        if self.fail_invite:
+            raise RuntimeError(self.fail_invite)
+        if room in self.joined:
+            return False
+        self.invites.append(room)
+        return True
 
     async def wait(self, pred: Callable[[Said], bool], timeout: float = 5.0) -> Said:
         async with asyncio.timeout(timeout):
@@ -328,6 +340,43 @@ async def test_list(rig: Rig) -> None:
     await rig.new()
     await rig.daemon.lobby("list")
     assert "`homelab-12`: running, sometimeskind/homelab#12" in rig.chat.last(LOBBY).text
+
+
+@pytest.mark.parametrize("state", ["running", "stopped"])
+async def test_join_invites_back_to_a_room_left(rig: Rig, state: str) -> None:
+    await rig.new()
+    if state == "stopped":
+        await rig.daemon.lobby(f"stop {ROOM}")
+    rig.chat.joined.clear()  # the operator left
+    calls = list(rig.host.calls)
+    await rig.daemon.lobby(f"join {ROOM}")
+    assert rig.chat.invites == [ROOM]
+    assert rig.chat.last(LOBBY).text == f"Invited you to `{ROOM}`."
+    # The session is as it was.
+    assert rig.host.calls == calls and rig.daemon.rooms[ROOM].state == state
+
+
+async def test_join_a_room_the_operator_is_in(rig: Rig) -> None:
+    await rig.new()
+    await rig.daemon.lobby(f"join {ROOM}")
+    assert rig.chat.last(LOBBY).text == f"You're already in `{ROOM}`."
+    assert rig.chat.invites == []
+
+
+@pytest.mark.parametrize("name", ["homelab-99", LOBBY])
+async def test_join_takes_rooms_in_the_map_only(rig: Rig, name: str) -> None:
+    await rig.new()
+    rig.chat.joined.clear()
+    await rig.daemon.lobby(f"join {name}")
+    assert rig.chat.last(LOBBY).text == f"No room `{name}`."
+    assert rig.chat.invites == []
+
+
+async def test_join_that_fails_says_so(rig: Rig) -> None:
+    await rig.new()
+    rig.chat.fail_invite = "403 no"
+    await rig.daemon.lobby(f"join {ROOM}")
+    assert rig.chat.last(LOBBY).text == f"Couldn't invite you to `{ROOM}`: 403 no"
 
 
 # --- identity ---------------------------------------------------------------------------------
