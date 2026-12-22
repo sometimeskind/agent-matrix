@@ -1,0 +1,13 @@
+# The vuln-scan job's threshold (sometimeskind/homelab#3153). Trivy reads this file from the
+# working directory. Accepted findings go in .trivyignore.yaml, each with a reason.
+exit-code: 1
+severity: [HIGH, CRITICAL]
+ignorefile: .trivyignore.yaml
+scan:
+  scanners: [vuln]
+  # Also requirements-dev.txt and the like; by default only requirements.txt is read.
+  file-patterns: ["pip:requirements.*\\.txt$"]
+  disable-telemetry: true
+  skip-version-check: true
+vulnerability:
+  ignore-unfixed: true

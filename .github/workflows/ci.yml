@@ -56,3 +56,47 @@ jobs:
 
       - name: Run tests
         run: pytest
+
+  # A known, fixable vulnerability in what this repo installs turns this red
+  # (sometimeskind/homelab#3153). Threshold in trivy.yaml, accepted findings in .trivyignore.yaml.
+  # pyproject.toml gives version ranges, which name no version to look up, so it installs them and
+  # scans the result. The development tools are read from their pins only: pyright brings a whole
+  # Node, which nothing here ships.
+  # A job of its own, with a read-only token and no secrets.
+  vuln-scan:
+    name: Vulnerability scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install Trivy (pinned release, checked by SHA-256)
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin" && tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP/bin" trivy
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Scan dependency files
+        run: trivy fs .
+
+      - name: Install the packages for the scan
+        run: |
+          python -m venv "$RUNNER_TEMP/deps"
+          "$RUNNER_TEMP/deps/bin/pip" install .
+
+      - name: Scan the installed packages
+        run: trivy rootfs "$RUNNER_TEMP/deps"
