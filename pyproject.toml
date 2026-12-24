@@ -10,7 +10,7 @@ requires-python = ">=3.13"
 dependencies = [
     # Pinned exactly: the channel relies on serve_loop's handshake-only era and on a private
     # handle (ServerSession._connection). tests/test_channel.py checks both on every bump.
-    "mcp==2.3.0",
+    "mcp==2.4.0",
     "anyio>=4.16.0,<5",
     "pydantic>=2.14.4,<3",
     # The daemon's Matrix client and the Markdown it renders for Matrix clients.
