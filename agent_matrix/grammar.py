@@ -3,7 +3,7 @@ never passed to a shell or a model by the lobby; in a room, it is the operator's
 the session.
 
 Lobby:
-    new <repo> [issue] [harness]    make a room and start its session
+    new [repo] [issue] [harness]    make a room and start its session (repo: homelab)
     list                            the rooms and their state
     stop <room>                     stop a room's session
     join <room>                     invite the operator back into a room they left
@@ -22,13 +22,15 @@ import re
 from dataclasses import dataclass
 
 OWNER = "sometimeskind"
+# Where the issues are, so `new 1224` and `new` need no repo.
+DEFAULT_REPO = "homelab"
 HARNESSES = ("claude", "agy")
 DEFAULT_HARNESS = "claude"
 
 LOBBY_HELP = (
     "The lobby takes:\n"
-    "- `new <repo> [issue] [harness]`: a room and its session (repo `homelab` or `owner/name`, "
-    "harness `claude`)\n"
+    "- `new [repo] [issue] [harness]`: a room and its session (repo `name` or `owner/name`, "
+    "`homelab` if left out; harness `claude`)\n"
     "- `list`: the rooms\n"
     "- `stop <room>`: stop a room's session\n"
     "- `join <room>`: get back into a room you left"
@@ -89,12 +91,15 @@ def parse_lobby(text: str) -> LobbyCommand:
         if not ROOM_RE.match(args[0]):
             raise GrammarError(f"`{args[0]}` is not a room name.")
         return Stop(args[0]) if verb == "stop" else Join(args[0])
-    if verb == "new" and 1 <= len(args) <= 3:
+    if verb == "new" and len(args) <= 3:
         return _parse_new(args)
     raise GrammarError(LOBBY_HELP)
 
 
 def _parse_new(args: list[str]) -> New:
+    # A repo named like an issue number or a harness needs its owner.
+    if not args or _ISSUE_RE.match(args[0]) or args[0].lower() in HARNESSES:
+        args = [DEFAULT_REPO, *args]
     m = _REPO_RE.match(args[0])
     if not m:
         raise GrammarError(f"`{args[0]}` is not a repo: `name` or `owner/name`.")

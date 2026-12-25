@@ -354,7 +354,7 @@ async def test_agy_is_refused_and_bad_grammar_gets_help(rig: Rig) -> None:
     assert "`agy` harness isn't available" in rig.chat.last(LOBBY).text
     await rig.daemon.lobby("please make me a room")
     said = rig.chat.last(LOBBY)
-    assert said.notice and "new <repo>" in said.text
+    assert said.notice and "new [repo]" in said.text
     assert rig.chat.made == []
 
 

@@ -197,13 +197,13 @@ class MatrixChat:
             self.store.save()
         if "lobby" not in self.store.meta:
             room_id = await self._make_in_space(
-                "Lobby", "Rooms are made here: `new <repo> [issue]`"
+                "Lobby", "Rooms are made here: `new [repo] [issue]`"
             )
             self.store.meta["lobby"] = room_id
             self.store.save()
             await self.say(
                 LOBBY,
-                "The lobby takes `new <repo> [issue]`, `list`, `stop <room>` and `join <room>`.",
+                "The lobby takes `new [repo] [issue]`, `list`, `stop <room>` and `join <room>`.",
             )
 
     async def _make_in_space(self, name: str, topic: str) -> str:
