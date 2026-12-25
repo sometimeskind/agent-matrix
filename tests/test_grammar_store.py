@@ -19,6 +19,11 @@ from agent_matrix.store import RoomRecord, Store, StoreError
         ("new homelab 4021", g.New("sometimeskind/homelab", 4021, "claude")),
         ("NEW other/repo #7 agy", g.New("other/repo", 7, "agy")),
         ("new homelab claude", g.New("sometimeskind/homelab", None, "claude")),
+        ("New", g.New("sometimeskind/homelab", None, "claude")),
+        ("New 1224", g.New("sometimeskind/homelab", 1224, "claude")),
+        ("new #1224 agy", g.New("sometimeskind/homelab", 1224, "agy")),
+        ("new claude", g.New("sometimeskind/homelab", None, "claude")),
+        ("new o/1224", g.New("o/1224", None, "claude")),
         ("list", g.List()),
         ("stop homelab-12", g.Stop("homelab-12")),
         ("Join homelab-12", g.Join("homelab-12")),
@@ -30,7 +35,8 @@ def test_lobby_grammar(text: str, expected: g.LobbyCommand) -> None:
 
 @pytest.mark.parametrize(
     "text",
-    ["", "hello", "new", "new a/b/c", "new homelab twelve", "new homelab agy 3", "stop ../x",
+    ["", "hello", "new 1 2", "new 1224 homelab",
+     "new a/b/c", "new homelab twelve", "new homelab agy 3", "stop ../x",
      "join", "join ../x", "join homelab-12 @eve:example.org",
      "list all", "new homelab 1 2", "new ..", "new ../x", "new a/..", "new a/$(id)", "new a;b",
      "new -a/b", "new https://x:y@h/a"],
