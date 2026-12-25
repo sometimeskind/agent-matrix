@@ -376,7 +376,7 @@ class Daemon:
             return
         log.info("room %s: made for %s", name, what)
         await self._notice(LOBBY, f"Made `{name}` for {self._what(room)}; its session is starting.")
-        self._spawn(self._start_session(room))
+        self._spawn(self._start_session(room, introduce=True))
 
     async def _join(self, name: str) -> None:
         """Whatever the session's state, which this doesn't touch."""
@@ -439,7 +439,7 @@ class Daemon:
 
     # --- sessions ---------------------------------------------------------------------------
 
-    async def _start_session(self, room: Room) -> None:
+    async def _start_session(self, room: Room, *, introduce: bool = False) -> None:
         room.state = "starting"
         try:
             r = room.record
@@ -453,7 +453,18 @@ class Daemon:
         room.record.last_message = self.clock()
         self.store.touch(room.name, room.record.last_message)
         log.info("room %s: session started", room.name)
-        await self._notice(room.name, "The session is ready.")
+        text = "The session is ready."
+        if introduce and room.record.issue is not None:
+            text += "\n\n" + await self._brief(room)
+        await self._notice(room.name, text)
+
+    async def _brief(self, room: Room) -> str:
+        """The issue and its open board items; the room works without them."""
+        try:
+            return await self.host.brief(room.name)
+        except (HostError, OSError) as e:
+            log.info("room %s: no brief: %s", room.name, e)
+            return f"{self._what(room)}: the issue and its board items couldn't be read."
 
     async def _resume(self, room: Room) -> None:
         if room.state != "stopped":

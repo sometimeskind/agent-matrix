@@ -15,6 +15,8 @@ from typing import Any, Protocol
 
 START_TIMEOUT = 300.0
 CALL_TIMEOUT = 30.0
+# room-brief ends its two reads after 35 s together at the latest.
+BRIEF_TIMEOUT = 45.0
 # room-session ends its own check after 40 s at the latest.
 CHECK_TIMEOUT = 60.0
 # room-session's exit code for a repo GitHub says isn't there; 1 is a check that failed.
@@ -43,6 +45,10 @@ class SessionHost(Protocol):
         ...
 
     async def start(self, room: str, repo: str, harness: str, issue: int | None) -> None: ...
+
+    async def brief(self, room: str) -> str:
+        """What the running room's issue is about and its open board items, as Markdown."""
+        ...
 
     async def stop(self, room: str) -> None: ...
 
@@ -106,6 +112,9 @@ class RoomSessionHost:
         await self._call(
             "start", room, "--repo", repo, "--harness", harness, *extra, timeout=START_TIMEOUT
         )
+
+    async def brief(self, room: str) -> str:
+        return (await self._call("brief", room, timeout=BRIEF_TIMEOUT)).strip()
 
     async def stop(self, room: str) -> None:
         await self._call("stop", room, timeout=60)

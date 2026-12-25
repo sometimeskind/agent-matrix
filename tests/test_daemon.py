@@ -43,6 +43,7 @@ class FakeHost:
     fail_start: str | None = None
     screens: list[str] = field(default_factory=list[str])
     repo_problem: HostError | None = None
+    brief_problem: HostError | None = None
 
     async def check_repo(self, repo: str) -> None:
         self.calls.append(("check_repo", repo))
@@ -54,6 +55,12 @@ class FakeHost:
         if self.fail_start:
             raise HostError(self.fail_start)
         self.running[room] = True
+
+    async def brief(self, room: str) -> str:
+        self.calls.append(("brief", room))
+        if self.brief_problem:
+            raise self.brief_problem
+        return "**An issue**: its title"
 
     async def stop(self, room: str) -> None:
         self.calls.append(("stop", room))
@@ -215,6 +222,32 @@ async def test_new_makes_room_token_and_session(rig: Rig) -> None:
     assert rig.store.socket_path(ROOM).is_socket()
     assert "Made `homelab-12`" in rig.chat.last(LOBBY).text
     assert Store.load(rig.store.root).rooms[ROOM].repo == "sometimeskind/homelab"
+
+
+async def test_the_first_message_introduces_the_issue(rig: Rig) -> None:
+    await rig.new()
+    first = rig.chat.last()
+    assert first.text == "The session is ready.\n\n**An issue**: its title"
+    assert first.notice
+    await rig.daemon.room_message(ROOM, "!stop")
+    await rig.daemon.room_message(ROOM, "resume")
+    await rig.chat.wait(lambda s: s.text == "The session is ready.")
+    assert rig.host.calls.count(("brief", ROOM)) == 1
+
+
+async def test_a_brief_that_fails_leaves_the_session_ready(rig: Rig) -> None:
+    rig.host.brief_problem = HostError("podman exec: gone")
+    await rig.new()
+    assert rig.daemon.rooms[ROOM].state == "running"
+    said = rig.chat.last().text
+    assert said.startswith("The session is ready.") and "couldn't be read" in said
+    assert "podman" not in said
+
+
+async def test_a_room_without_an_issue_has_no_brief(rig: Rig) -> None:
+    await rig.new("new factory")
+    assert rig.chat.last("factory-1").text == "The session is ready."
+    assert not any(c[0] == "brief" for c in rig.host.calls)
 
 
 async def test_new_twice_for_one_issue_is_refused(rig: Rig) -> None:
