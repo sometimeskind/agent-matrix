@@ -375,7 +375,7 @@ async def test_new_from_the_lobby_end_to_end(
         await chat.sync_once(daemon, timeout_ms=0)
         await chat.drain()
         for _ in range(100):
-            if any(m["body"] == "The session is ready." for m in server.messages()):
+            if any(m["body"].startswith("The session is ready.") for m in server.messages()):
                 break
             await asyncio.sleep(0.01)
         assert ("start", "homelab-12", "sometimeskind/homelab", "claude", "12") in host.calls
@@ -383,6 +383,7 @@ async def test_new_from_the_lobby_end_to_end(
         bodies = [(m["room"], m["msgtype"], m["body"]) for m in server.messages()]
         made = "Made `homelab-12` for sometimeskind/homelab#12; its session is starting."
         assert ("!r2:example.org", "m.notice", made) in bodies
-        assert (room_id, "m.notice", "The session is ready.") in bodies
+        ready = "The session is ready.\n\n**An issue**: its title"
+        assert (room_id, "m.notice", ready) in bodies
     finally:
         await daemon.close()
