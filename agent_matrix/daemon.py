@@ -11,6 +11,10 @@ What the core decides:
   refused with the existing room's name. No `new` or `resume` past the live-session limit or
   under the memory floor. A `new` for a repo that isn't found, or can't be checked, makes
   nothing.
+- Any other lobby message is a question for the lobby's agent, asked through the host, one at a
+  time and beside the commands. A command it proposes becomes a card, kept in memory only, which
+  the operator's 👍 runs once as if typed (homelab
+  docs/pilot/notes/lobby-agent-behind-the-daemon.md).
 - An approval, a question or a plan gets an ID and a message in the room. The first answer
   counts; a later one gets a notice. Nothing is ever settled on a timeout or by anyone but the
   operator (the chat side passes on the operator's messages only).
@@ -168,6 +172,10 @@ class Daemon:
         self.plan_dialog_wait = plan_dialog_wait
         self.clock = clock
         self.rooms: dict[str, Room] = {}
+        # The lobby question asked last, which is being answered until the task is done.
+        self.question: asyncio.Task[Any] | None = None
+        # Message ID -> the command the lobby's agent proposed in it, until a 👍 or 👎.
+        self.cards: dict[str, grammar.LobbyCommand] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
 
     # --- lifecycle --------------------------------------------------------------------------
@@ -230,28 +238,13 @@ class Daemon:
     # --- the chat side's entry points ---------------------------------------------------------
 
     async def lobby(self, text: str) -> None:
-        """A message from the operator in the lobby."""
+        """A message from the operator in the lobby: a command, or a question for its agent."""
         try:
             cmd = grammar.parse_lobby(text)
-        except grammar.GrammarError as e:
-            await self._notice(LOBBY, str(e))
+        except grammar.GrammarError:
+            await self._ask(text)
             return
-        match cmd:
-            case grammar.New():
-                await self._new(cmd)
-            case grammar.List():
-                await self._notice(LOBBY, self._list_text())
-            case grammar.Stop(room=name):
-                room = self.rooms.get(name)
-                if room is None:
-                    await self._notice(LOBBY, f"No room `{name}`.")
-                elif room.state != "running":
-                    await self._notice(LOBBY, f"`{name}` is {room.state}.")
-                else:
-                    await self._stop_session(room, "on `stop` in the lobby", "stop")
-                    await self._notice(LOBBY, f"Stopped `{name}`.")
-            case grammar.Join(room=name):
-                await self._join(name)
+        await self._command(cmd)
 
     async def room_message(self, name: str, text: str, thread: str | None = None) -> None:
         """A message from the operator in a room; `thread` is the thread it was written in, None
@@ -289,7 +282,10 @@ class Daemon:
         await self._to_session(room, text, thread)
 
     async def reaction(self, name: str, message_id: str, allow: bool) -> None:
-        """👍 (allow) or 👎 from the operator on one of the daemon's messages in a room."""
+        """👍 (allow) or 👎 from the operator on a message in a room or the lobby."""
+        if name == LOBBY:
+            await self._settle_card(message_id, allow)
+            return
         room = self.rooms.get(name)
         if room is None:
             return
@@ -299,6 +295,84 @@ class Daemon:
 
     # --- the lobby --------------------------------------------------------------------------
 
+    async def _command(self, cmd: grammar.LobbyCommand) -> None:
+        """Run a lobby command, typed or on a card the operator approved."""
+        match cmd:
+            case grammar.New():
+                await self._new(cmd)
+            case grammar.List():
+                await self._notice(LOBBY, self._list_text())
+            case grammar.Stop(room=name):
+                room = self.rooms.get(name)
+                if room is None:
+                    await self._notice(LOBBY, f"No room `{name}`.")
+                elif room.state != "running":
+                    await self._notice(LOBBY, f"`{name}` is {room.state}.")
+                else:
+                    await self._stop_session(room, "on `stop` in the lobby", "stop")
+                    await self._notice(LOBBY, f"Stopped `{name}`.")
+            case grammar.Join(room=name):
+                await self._join(name)
+
+    async def _ask(self, text: str) -> None:
+        """Pass a question to the lobby's agent, in a task of its own: the chat side hands over
+        the lobby's next message or reaction only when this one is handled."""
+        if self.question is not None and not self.question.done():
+            log.info("lobby: question refused: another is being answered")
+            await self._notice(
+                LOBBY, "Another question is being answered. Send this one again after that."
+            )
+            return
+        low = self._low_memory()
+        if low is not None:
+            await self._not_answered(low[1], f" {low[0]}")
+            return
+        self.question = self._spawn(self._ask_agent(text))
+
+    async def _ask_agent(self, text: str) -> None:
+        try:
+            answer = await self.host.ask_lobby(text, self._list_text())
+        except (HostError, OSError) as e:
+            await self._not_answered(str(e))
+            return
+        log.info("lobby: question answered")
+        if answer.text:
+            await self._say(LOBBY, answer.text)
+        if answer.command is not None:
+            await self._propose(answer.command)
+
+    async def _not_answered(self, cause: str, why: str = "") -> None:
+        log.info("lobby: question not answered: %s", cause)
+        text = f"The question couldn't be answered.{why}"
+        await self._notice(LOBBY, f"{text}\n\n{grammar.LOBBY_HELP}")
+
+    async def _propose(self, command: str) -> None:
+        """Post a card for a command the lobby's agent proposed, if the lobby takes it."""
+        try:
+            cmd = grammar.parse_lobby(command)
+        except grammar.GrammarError:
+            log.info("lobby: proposed command refused: not in the grammar")
+            await self._notice(
+                LOBBY, "The agent proposed a command the lobby doesn't take, so it can't be run."
+            )
+            return
+        shown = " ".join(command.split())
+        message_id = await self._say(
+            LOBBY, f"💡 Proposed: `{shown}`\nReact 👍 to run it, or 👎 to drop it."
+        )
+        if message_id is not None:
+            self.cards[message_id] = cmd
+            log.info("lobby: card for `%s` posted", type(cmd).__name__.lower())
+
+    async def _settle_card(self, message_id: str, allow: bool) -> None:
+        cmd = self.cards.pop(message_id, None)
+        if cmd is None:
+            return
+        verb = type(cmd).__name__.lower()
+        log.info("lobby: card for `%s` %s by reaction", verb, "run" if allow else "dropped")
+        if allow:
+            await self._command(cmd)
+
     def _live_count(self) -> int:
         return sum(1 for r in self.rooms.values() if r.state != "stopped")
 
@@ -307,6 +381,10 @@ class Daemon:
         if self._live_count() >= self.max_live:
             live = f"{self.max_live} sessions are live"
             return f"{live}: stop one first.", live
+        return self._low_memory()
+
+    def _low_memory(self) -> tuple[str, str] | None:
+        """Why there is no memory for a container, as `_cannot_start` gives it."""
         try:
             available = self.host.available_mb()
         except (HostError, OSError) as e:

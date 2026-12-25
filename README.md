@@ -26,7 +26,7 @@ The core takes the operator's lobby messages, room messages and reactions from t
 
 A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-matrix` (a `subPath` of the daemon's volume). The daemon's mounts never change, so a room made while it runs needs no restart. A room can't change its token or plant a symlink there, and it can't see another room's directory. A missing directory fails the pod's start, so the daemon makes it before it starts the session. Tried on pilot on 2026-12-17 (podman 6.2.1, SELinux enforcing): a room at another MCS level read its token and connected, and couldn't write.
 
-**The lobby** takes `new [repo] [issue] [harness]`, `list`, `stop <room>` and `join <room>` (`grammar.py`). The repo is `homelab` when left out: `new 1224` or `new`. A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue. `join` invites the operator, and only the operator, back into a room of the map they left (homelab#4050); the session isn't touched.
+**The lobby** takes `new [repo] [issue] [harness]`, `list`, `stop <room>` and `join <room>` (`grammar.py`). The repo is `homelab` when left out: `new 1224` or `new`. A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue. `join` invites the operator, and only the operator, back into a room of the map they left (homelab#4050); the session isn't touched. No model reads a command. Any other message is a question for [the lobby's agent](#the-lobbys-agent).
 
 **A room** takes `!status`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]` and a question's numbers. Anything else goes to the session.
 
@@ -43,6 +43,22 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 - A session that dies is noticed (its channel goes, and the host says it isn't alive, after 15 s), and `resume` starts it again.
 - A daemon restart stops no session. The map comes back from `state.json` and the host's list, the channels reconnect and replay their open approvals. A question or a plan open at the restart falls back to the terminal: its hook's connection ends with the old daemon.
 
+### The lobby's agent
+
+A lobby message the grammar refuses goes to the lobby's agent (homelab#4487; the decision is homelab's `docs/pilot/notes/lobby-agent-behind-the-daemon.md`). The daemon doesn't run the agent: it calls `room-session ask-lobby`, with no other argument.
+
+| | |
+|---|---|
+| Input, on stdin | one JSON object: `{"message": "<the operator's text>", "rooms": "<the text list posts>"}` |
+| Output, on stdout with exit 0 | one JSON object: `{"answer": "<Markdown>", "command": "<one lobby command>"}`. `command` is left out or null when there is none; a blank one counts as none |
+| Time limit | 180 s, after which the daemon kills the call |
+
+- **The answer** is posted in the lobby and pushes.
+- **No answer:** a non-zero exit, a timeout, other output, or an empty answer without a command gives a notice that the question couldn't be answered, with the list of commands. So does available memory that is under the floor or can't be read, and then nothing is called. A `room-session` without `ask-lobby` is a non-zero exit.
+- **One question at a time.** Another one gets a notice to send it again. Commands and reactions are handled meanwhile. Asking doesn't count towards the four live sessions.
+- **A proposed command** is checked with the lobby's grammar. One the grammar refuses gets a notice. One it accepts is posted as a card that names it: the operator's 👍 runs it once, as if typed, 👎 drops it, and nothing else runs it. Cards are kept in memory only, so after a daemon restart a 👍 on an old card does nothing.
+- **The journal** says that a question was answered or why not, and what became of a card. It never holds the question, the answer or what `ask-lobby` printed.
+
 ### Matrix
 
 `@pilot` is an application service with no URL. Every request carries the registration's `as_token` and `?user_id=<the bot>`, and the bot polls `/sync` (homelab `docs/matrix/README.md`, The bots).
@@ -55,8 +71,8 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
   - a message older than 30 minutes, sent while the daemon was away.
 
   Each gets a notice. A reply's quoted fallback is stripped.
-- **Threads:** a room message's `m.thread` root is passed to the core with it. A reply posted in a thread carries an `m.thread` relation to that root, with the root as its reply fallback (`is_falling_back`) for clients without threads. The lobby's threads are ignored: its notices go to its main timeline.
-- **Push:** replies, approvals and questions go out as `m.text`. Everything else is an `m.notice`, which Synapse's default `.m.rule.suppress_notices` doesn't push.
+- **Threads:** a room message's `m.thread` root is passed to the core with it. A reply posted in a thread carries an `m.thread` relation to that root, with the root as its reply fallback (`is_falling_back`) for clients without threads. The lobby's threads are ignored: all the daemon posts there goes to its main timeline.
+- **Push:** replies, approvals, questions, and the lobby agent's answers and cards go out as `m.text`. Everything else is an `m.notice`, which Synapse's default `.m.rule.suppress_notices` doesn't push.
 - **Matrix down:** a send is retried with backoff for up to an hour under one transaction ID, so a retry never posts twice. One room's sends keep their order. Sync resumes from the last batch kept in `state.json`. The first sync acts on no backlog.
 - **Typing** is refreshed every 20 s through a turn, for at most three hours.
 

@@ -14,6 +14,7 @@ import httpx2
 import pytest
 
 from agent_matrix.daemon import LOBBY, Daemon
+from agent_matrix.host import LobbyAnswer
 from agent_matrix.matrix import MatrixChat, MatrixConfig, MatrixError, reaction_verdict, render
 from agent_matrix.store import RoomRecord, Store
 from tests.conftest import Clock
@@ -151,10 +152,10 @@ def event(
     }
 
 
-def reaction(target: str, key: str) -> dict[str, Any]:
+def reaction(target: str, key: str, sender: str = OPERATOR) -> dict[str, Any]:
     return {
         "type": "m.reaction",
-        "sender": OPERATOR,
+        "sender": sender,
         "origin_server_ts": 1_000_000_000,
         "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}},
     }
@@ -296,6 +297,17 @@ async def test_operator_messages_reach_the_core(chat: MatrixChat, server: FakeMa
     assert Store.load(chat.store.root).meta["since"] == "b1"
 
 
+async def test_only_the_operators_lobby_reactions_reach_the_core(
+    chat: MatrixChat, server: FakeMatrix
+) -> None:
+    eve = "@eve:example.org"
+    rec = await synced(chat, server, batch(1, {"!r2:example.org": [
+        reaction("$e5", "👍", sender=eve), reaction("$e5", "👎"), reaction("$e6", "👍"),
+        reaction("$e6", "👎", sender=eve), reaction("$e6", "👍", sender=BOT),
+    ]}))  # fmt: skip
+    assert rec.calls == [("reaction", LOBBY, "$e5", False), ("reaction", LOBBY, "$e6", True)]
+
+
 async def test_what_is_not_passed_on(chat: MatrixChat, server: FakeMatrix, clock: Clock) -> None:
     room = "!r3:example.org"
     edit = event("* fixed", extra={"m.relates_to": {"rel_type": "m.replace", "event_id": "$a"}})
@@ -385,5 +397,36 @@ async def test_new_from_the_lobby_end_to_end(
         assert ("!r2:example.org", "m.notice", made) in bodies
         ready = "The session is ready.\n\n**An issue**: its title"
         assert (room_id, "m.notice", ready) in bodies
+    finally:
+        await daemon.close()
+
+
+async def test_a_question_holds_up_nothing_end_to_end(
+    chat: MatrixChat, server: FakeMatrix, clock: Clock
+) -> None:
+    lobby, gate = "!r2:example.org", asyncio.Event()
+    host = FakeHost(answer=LobbyAnswer("Not yet.", "new homelab 12"), answer_gate=gate)
+    daemon = Daemon(chat.store, host, chat, clock=clock)
+    await chat.setup()
+    await daemon.start()
+    try:
+        await chat.sync_once(daemon)
+        server.syncs = [batch(1, {lobby: [event("does it have a room?"), event("list")]})]
+        await chat.sync_once(daemon, timeout_ms=0)
+        await chat.drain()
+        assert server.messages()[-1]["body"] == "No rooms."  # `list`, with the question open
+        gate.set()
+        assert daemon.question is not None
+        await daemon.question
+        answer, card = server.messages()[-2:]
+        assert (answer["msgtype"], answer["body"]) == ("m.text", "Not yet.")
+        assert card["msgtype"] == "m.text" and "`new homelab 12`" in card["body"]
+        card_id = list(server.events.values())[-1]
+        thumbs = [reaction(card_id, "👍"), reaction(card_id, "👍")]
+        server.syncs = [batch(2, {lobby: thumbs})]
+        await chat.sync_once(daemon, timeout_ms=0)
+        await chat.drain()
+        made = [r.body["name"] for r in server.requests if r.path == "/createRoom"]
+        assert made == ["Working rooms", "Lobby", "homelab-12"]
     finally:
         await daemon.close()

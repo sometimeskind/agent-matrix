@@ -9,8 +9,9 @@ invited, and only the operator's messages and reactions are passed on.
   are kept in the store's `meta`, so a restart finds them again.
 - **Sends** are retried with backoff while Matrix is unreachable or answers 5xx or 429, under
   the same transaction ID, so a retry never posts twice. One room's sends keep their order.
-- **Push**: replies, approvals and questions are `m.text`; everything else is `m.notice`, which
-  Synapse's default rule `.m.rule.suppress_notices` never pushes.
+- **Push**: replies, approvals and questions, and the lobby agent's answers and cards, are
+  `m.text`; everything else is `m.notice`, which Synapse's default rule
+  `.m.rule.suppress_notices` never pushes.
 - **Threads**: a room message's `m.thread` root is passed to the core with it, and the core
   names it back for the session's replies, which go in that thread. The lobby has none.
 - **Sync**: the operator's events are handled in order within a room, rooms side by side. A
@@ -377,7 +378,7 @@ class MatrixChat:
         content: dict[str, Any] = event.get("content") or {}
         relates: dict[str, Any] = content.get("m.relates_to") or {}
         if event.get("type") == "m.reaction":
-            if name == LOBBY or relates.get("rel_type") != "m.annotation":
+            if relates.get("rel_type") != "m.annotation":
                 return
             verdict = reaction_verdict(str(relates.get("key", "")))
             target = relates.get("event_id")
