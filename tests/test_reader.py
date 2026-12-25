@@ -7,7 +7,7 @@ import asyncio
 import json
 import socket
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +30,7 @@ type Asgi = Callable[[Any, Any, Any], Awaitable[None]]
 
 
 @asynccontextmanager
-async def served(app: Asgi) -> AsyncIterator[str]:
+async def served(app: Asgi) -> AsyncGenerator[str]:
     """The app on a loopback port of its own; yields its address."""
     config = uvicorn.Config(
         app, host="127.0.0.1", port=0, log_config=None, timeout_graceful_shutdown=1
@@ -203,7 +203,7 @@ def free_port() -> int:
 
 
 @asynccontextmanager
-async def running(tmp_path: Path, github_url: str, board_url: str) -> AsyncIterator[Reader]:
+async def running(tmp_path: Path, github_url: str, board_url: str) -> AsyncGenerator[Reader]:
     reader = Reader(
         free_port(), tmp_path / "log", tmp_path / "github-token", tmp_path / "board-token"
     )
@@ -421,10 +421,11 @@ async def test_a_timeout_is_an_error(reader: Reader, github: FakeGitHub, board: 
 async def test_unreachable_servers_are_an_error(tmp_path: Path) -> None:
     nowhere = f"http://127.0.0.1:{free_port()}"
     async with running(tmp_path, nowhere, nowhere) as reader:
-        assert "GitHub failed" in await reader.error("search_issues", words="x")
-        assert "GitHub failed" in await reader.error("show_issue", number=1)
-        assert "the board failed" in await reader.error("list_items")
-        assert "the board failed" in await reader.error("show_item", item_id="abc")
+        github, board = "GitHub failed: ConnectError", "the board failed: ConnectError"
+        assert await reader.error("search_issues", words="x") == github
+        assert await reader.error("show_issue", number=1) == github
+        assert await reader.error("list_items") == board
+        assert await reader.error("show_item", item_id="abc") == board
 
 
 async def test_a_changed_token_file_is_used_by_the_next_call(

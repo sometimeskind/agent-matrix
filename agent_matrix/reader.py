@@ -110,6 +110,8 @@ def redact(text: str, token: str) -> str:
 
 def problem(e: Exception) -> str:
     """An error's kind. Its own text may hold what was sent."""
+    while isinstance(e, ExceptionGroup):
+        e = e.exceptions[0]
     if isinstance(e, TimeoutError | httpx2.TimeoutException):
         return "no answer in time"
     return type(e).__name__
