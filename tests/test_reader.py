@@ -358,13 +358,11 @@ async def test_a_repo_of_another_owner_is_refused(reader: Reader, github: FakeGi
     assert github.requests == []
 
 
-@pytest.mark.parametrize("status", [301, 401, 403, 404, 500])
-async def test_a_failing_github_is_an_error(
-    reader: Reader, github: FakeGitHub, status: int
-) -> None:
-    github.fail = status
-    assert f"GitHub failed: HTTP {status}" in await reader.error("search_issues", words="x")
-    assert f"GitHub failed: HTTP {status}" in await reader.error("show_issue", number=1)
+async def test_a_failing_github_is_an_error(reader: Reader, github: FakeGitHub) -> None:
+    for status in (301, 401, 403, 404, 500):
+        github.fail = status
+        assert f"GitHub failed: HTTP {status}" in await reader.error("search_issues", words="x")
+        assert f"GitHub failed: HTTP {status}" in await reader.error("show_issue", number=1)
 
 
 async def test_an_answer_that_isnt_githubs_is_an_error(reader: Reader, github: FakeGitHub) -> None:
@@ -400,11 +398,12 @@ async def test_a_long_list_is_cut_and_says_so(reader: Reader, board: FakeBoard) 
     assert "[Cut: the first 40000 of " in text
 
 
-@pytest.mark.parametrize("status", [401, 500, 503])
-async def test_a_failing_board_is_an_error(reader: Reader, board: FakeBoard, status: int) -> None:
-    board.fail = status
-    assert f"the board failed: HTTP {status}" in await reader.error("list_items")
-    assert f"the board failed: HTTP {status}" in await reader.error("show_item", item_id="abc")
+async def test_a_failing_board_is_an_error(reader: Reader, board: FakeBoard) -> None:
+    for status in (401, 500, 503):
+        board.fail = status
+        assert await reader.error("list_items") == f"the board failed: HTTP {status}"
+        text = await reader.error("show_item", item_id="abc")
+        assert text == f"the board failed: HTTP {status}"
 
 
 # --- both -----------------------------------------------------------------------------------
