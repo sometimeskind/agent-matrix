@@ -1,6 +1,8 @@
-"""The fixed grammar the daemon takes, in the lobby and in a room. Text that doesn't parse is
-never passed to a shell or a model by the lobby; in a room, it is the operator's message to
-the session.
+"""The fixed grammar the daemon takes, in the lobby and in a room. What parses is run by the
+daemon itself, and no model reads it. Text that doesn't parse is, in the lobby, a question for
+the lobby's agent, and in a room the operator's message to the session. It is never passed to a
+shell. A command the lobby's agent proposes is checked with the same grammar, and runs only on
+the operator's 👍.
 
 Lobby:
     new [repo] [issue] [harness]    make a room and start its session (repo: homelab)

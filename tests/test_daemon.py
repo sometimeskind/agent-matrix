@@ -16,7 +16,14 @@ from typing import Any
 import pytest
 
 from agent_matrix.daemon import LOBBY, Daemon
-from agent_matrix.host import HostError, HostRoom, RepoNotFound, RoomSessionHost
+from agent_matrix.host import (
+    ASK_TIMEOUT,
+    HostError,
+    HostRoom,
+    LobbyAnswer,
+    RepoNotFound,
+    RoomSessionHost,
+)
 from agent_matrix.protocol import (
     ENV_ROOM,
     ENV_SOCKET,
@@ -45,6 +52,24 @@ class FakeHost:
     repo_problem: HostError | None = None
     brief_problem: HostError | None = None
     brief_text: str = "**An issue**: its title"
+    memory_problem: HostError | None = None
+    answer: LobbyAnswer = field(default_factory=lambda: LobbyAnswer("It is **#7**."))
+    answer_problem: HostError | None = None
+    answer_gate: asyncio.Event | None = None  # the agent answers once it is set
+    asked_host: RoomSessionHost | None = None  # asks this one instead, with a stand-in command
+
+    async def ask_lobby(self, message: str, rooms: str) -> LobbyAnswer:
+        self.calls.append(("ask_lobby", message, rooms))
+        if self.answer_gate is not None:
+            await self.answer_gate.wait()
+        if self.answer_problem:
+            raise self.answer_problem
+        if self.asked_host is not None:
+            return await self.asked_host.ask_lobby(message, rooms)
+        return self.answer
+
+    def asked(self) -> list[str]:
+        return [c[1] for c in self.calls if c[0] == "ask_lobby"]
 
     async def check_repo(self, repo: str) -> None:
         self.calls.append(("check_repo", repo))
@@ -82,6 +107,8 @@ class FakeHost:
         return {r: HostRoom(r, up) for r, up in self.running.items()}
 
     def available_mb(self) -> int:
+        if self.memory_problem:
+            raise self.memory_problem
         return self.memory_mb
 
 
@@ -195,6 +222,16 @@ class Rig:
         await self.chat.wait(
             lambda s: s in self.chat.said[before:] and ("ready" in s.text or "didn't" in s.text)
         )
+
+    async def ask(self, text: str) -> list[Said]:
+        """Send the lobby a question and give what the lobby got for it, once it is answered."""
+        before = len(self.chat.said)
+        await self.daemon.lobby(text)
+        if self.daemon.question is not None:
+            await self.daemon.question
+        said = self.chat.said[before:]
+        assert all(s.room == LOBBY for s in said)
+        return said
 
 
 @pytest.fixture
@@ -363,12 +400,9 @@ async def test_live_limit_and_memory_floor(rig: Rig) -> None:
     assert len(rig.chat.made) == 4
 
 
-async def test_agy_is_refused_and_bad_grammar_gets_help(rig: Rig) -> None:
+async def test_agy_is_refused(rig: Rig) -> None:
     await rig.daemon.lobby("new homelab 3 agy")
     assert "`agy` harness isn't available" in rig.chat.last(LOBBY).text
-    await rig.daemon.lobby("please make me a room")
-    said = rig.chat.last(LOBBY)
-    assert said.notice and "new [repo]" in said.text
     assert rig.chat.made == []
 
 
@@ -424,6 +458,202 @@ async def test_join_that_fails_says_so(rig: Rig) -> None:
     rig.chat.fail_invite = "403 no"
     await rig.daemon.lobby(f"join {ROOM}")
     assert rig.chat.last(LOBBY).text == f"Couldn't invite you to `{ROOM}`: 403 no"
+
+
+# --- the lobby's agent ------------------------------------------------------------------------
+
+QUESTION = "which issue was about the backups?"
+
+
+def stand_in(tmp_path: Path, script: str) -> RoomSessionHost:
+    fake = tmp_path / "room-session"
+    fake.write_text(f"#!/bin/sh\n{script}\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+    return RoomSessionHost(command=str(fake))
+
+
+def is_cannot_answer(said: Said) -> bool:
+    commands = ("`new [repo] [issue] [harness]`", "`list`", "`stop <room>`", "`join <room>`")
+    return (
+        said.notice
+        and said.text.startswith("The question couldn't be answered.")
+        and all(c in said.text for c in commands)
+    )
+
+
+async def test_a_loose_message_is_answered_by_the_agent(rig: Rig) -> None:
+    await rig.new()
+    await rig.daemon.lobby("list")
+    rooms = rig.chat.last(LOBBY).text
+    assert ROOM in rooms
+    said = await rig.ask(QUESTION)
+    assert ("ask_lobby", QUESTION, rooms) in rig.host.calls
+    assert [(s.text, s.notice) for s in said] == [("It is **#7**.", False)]
+
+
+async def test_what_looks_like_a_command_goes_to_the_agent_too(rig: Rig) -> None:
+    for text in ("stop ../x", "new homelab twelve", "list all"):
+        await rig.ask(text)
+    assert rig.host.asked() == ["stop ../x", "new homelab twelve", "list all"]
+
+
+async def test_asking_needs_no_free_room(rig: Rig) -> None:
+    for n in range(4):
+        await rig.new(f"new homelab {n + 1}")
+    assert [s.text for s in await rig.ask(QUESTION)] == ["It is **#7**."]
+
+
+@pytest.mark.parametrize("agent", ["fails", "is answering"])
+async def test_commands_work_without_the_agent(rig: Rig, agent: str) -> None:
+    gate = asyncio.Event()
+    if agent == "fails":
+        rig.host.answer_problem = HostError("down")
+        await rig.ask(QUESTION)
+    else:
+        rig.host.answer_gate = gate
+        await rig.daemon.lobby(QUESTION)
+    await rig.new()
+    assert rig.chat.made == [ROOM]
+    await rig.daemon.lobby("list")
+    assert f"`{ROOM}`: running" in rig.chat.last(LOBBY).text
+    rig.chat.joined.clear()  # the operator left
+    await rig.daemon.lobby(f"join {ROOM}")
+    assert rig.chat.invites == [ROOM]
+    await rig.daemon.lobby(f"stop {ROOM}")
+    assert rig.daemon.rooms[ROOM].state == "stopped"
+    assert rig.host.asked() == [QUESTION]
+    if agent == "is answering":
+        assert rig.daemon.question is not None and not rig.daemon.question.done()
+        gate.set()
+        await rig.daemon.question
+        assert rig.chat.last(LOBBY).text == "It is **#7**."
+
+
+@pytest.mark.parametrize(
+    ("script", "cause"),
+    [
+        ("exit 1", "exit 1"),
+        ("""echo '{"answer": "half of it"}'; exit 2""", "exit 2"),
+        ("exec sleep 30", "no answer after 0.3s"),
+        ("true", "the output isn't an answer"),
+        ("echo no JSON", "the output isn't an answer"),
+        ("""echo '["an answer"]'""", "the output isn't an answer"),
+        ("""echo '{"command": "list"}'""", "the output isn't an answer"),
+        ("""echo '{"answer": "yes", "command": 3}'""", "the output isn't an answer"),
+        ("""echo '{"answer": ""}'""", "the answer is empty"),
+        ("""echo '{"answer": " ", "command": null}'""", "the answer is empty"),
+    ],
+)
+async def test_a_call_that_gives_no_answer_gets_a_notice(
+    rig: Rig,
+    tmp_path: Path,
+    journal: Journal,
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+    cause: str,
+) -> None:
+    assert ASK_TIMEOUT == 180
+    if "sleep" in script:
+        monkeypatch.setattr("agent_matrix.host.ASK_TIMEOUT", 0.3)
+    rig.host.asked_host = stand_in(tmp_path, script)
+    [said] = await rig.ask(QUESTION)
+    assert is_cannot_answer(said)
+    journal.one(f"lobby: question not answered: room-session ask-lobby: {cause}")
+
+
+async def test_a_missing_room_session_gets_a_notice(rig: Rig, tmp_path: Path) -> None:
+    rig.host.asked_host = RoomSessionHost(command=str(tmp_path / "none"))
+    [said] = await rig.ask(QUESTION)
+    assert is_cannot_answer(said)
+
+
+@pytest.mark.parametrize("memory", ["low", "unreadable"])
+async def test_without_memory_nothing_is_asked(rig: Rig, memory: str) -> None:
+    if memory == "low":
+        rig.host.memory_mb = 1535
+    else:
+        rig.host.memory_problem = HostError("no MemAvailable")
+    [said] = await rig.ask(QUESTION)
+    assert is_cannot_answer(said)
+    assert rig.host.calls == []
+
+
+async def test_one_question_at_a_time(rig: Rig) -> None:
+    rig.host.answer_gate = gate = asyncio.Event()
+    await rig.daemon.lobby(QUESTION)
+    await rig.daemon.lobby("and the other one?")
+    said = rig.chat.last(LOBBY)
+    assert said.notice and "Send this one again" in said.text
+    gate.set()
+    assert rig.daemon.question is not None
+    await rig.daemon.question
+    assert rig.host.asked() == [QUESTION]
+    await rig.ask("and the other one?")
+    assert rig.host.asked() == [QUESTION, "and the other one?"]
+
+
+async def test_a_proposed_new_runs_once_on_a_thumbs_up(rig: Rig) -> None:
+    rig.host.answer = LobbyAnswer("It has no room yet.", "new  homelab 12")
+    answer, card = await rig.ask(QUESTION)
+    assert answer.text == "It has no room yet."
+    assert "`new homelab 12`" in card.text and not card.notice
+    await rig.daemon.reaction(LOBBY, answer.id, allow=True)  # not the card
+    assert rig.chat.made == []
+    await rig.daemon.reaction(LOBBY, card.id, allow=True)
+    await rig.chat.wait(lambda s: "ready" in s.text)
+    assert rig.chat.made == [ROOM]
+    n = len(rig.chat.said)
+    await rig.daemon.reaction(LOBBY, card.id, allow=True)
+    assert rig.chat.made == [ROOM] and len(rig.chat.said) == n
+
+
+async def test_a_proposed_new_is_dropped_on_a_thumbs_down(rig: Rig) -> None:
+    rig.host.answer = LobbyAnswer("", "new homelab 12")
+    [card] = await rig.ask(QUESTION)
+    await rig.daemon.reaction(LOBBY, card.id, allow=False)
+    await rig.daemon.reaction(LOBBY, card.id, allow=True)
+    assert rig.chat.made == [] and rig.daemon.rooms == {}
+    assert rig.chat.said == [card]
+
+
+async def test_a_card_is_gone_after_a_restart(rig: Rig, clock: Clock) -> None:
+    rig.host.answer = LobbyAnswer("", "new homelab 12")
+    [card] = await rig.ask(QUESTION)
+    daemon = Daemon(Store.load(rig.store.root), rig.host, rig.chat, clock=clock)
+    await daemon.start()
+    try:
+        await daemon.reaction(LOBBY, card.id, allow=True)
+        assert rig.chat.made == [] and rig.chat.said == [card]
+    finally:
+        await daemon.close()
+
+
+@pytest.mark.parametrize("command", ["status", "new a/$(id)", "list; stop homelab-1", "stop a b"])
+async def test_a_proposal_outside_the_grammar_gets_no_card(rig: Rig, command: str) -> None:
+    rig.host.answer = LobbyAnswer("Try this.", command)
+    answer, refusal = await rig.ask(QUESTION)
+    assert answer.text == "Try this."
+    assert refusal.notice and "a command the lobby doesn't take" in refusal.text
+    assert rig.daemon.cards == {}
+    await rig.daemon.reaction(LOBBY, refusal.id, allow=True)
+    assert rig.host.calls == [("ask_lobby", QUESTION, "No rooms.")]
+
+
+async def test_room_session_host_asks_on_stdin(tmp_path: Path) -> None:
+    argv, stdin = tmp_path / "argv", tmp_path / "stdin"
+    answer = '{"answer": "**Yes**", "command": "list"}'
+    script = f"printf '%s\\n' \"$@\" > {argv}\ncat > {stdin}\necho '{answer}'"
+    message = 'is "this" one $(id)\nor é?'
+    got = await stand_in(tmp_path, script).ask_lobby(message, "No rooms.")
+    assert got == LobbyAnswer("**Yes**", "list")
+    assert argv.read_text().splitlines() == ["ask-lobby"]
+    assert json.loads(stdin.read_text()) == {"message": message, "rooms": "No rooms."}
+
+
+@pytest.mark.parametrize("command", ["", ', "command": null', ', "command": ""'])
+async def test_room_session_host_reads_an_answer_alone(tmp_path: Path, command: str) -> None:
+    host = stand_in(tmp_path, f"""echo '{{"answer": "Yes"{command}}}'""")
+    assert await host.ask_lobby(QUESTION, "No rooms.") == LobbyAnswer("Yes")
 
 
 # --- identity ---------------------------------------------------------------------------------
@@ -814,6 +1044,23 @@ async def test_journal_death_and_idle_stop(rig: Rig, journal: Journal, clock: Cl
     clock.now += 25 * 3600
     await rig.daemon.reconcile()
     journal.one("room homelab-13: session stopped (idle)")
+
+
+async def test_journal_questions_hold_no_text(rig: Rig, tmp_path: Path, journal: Journal) -> None:
+    rig.host.answer = LobbyAnswer("It has no room yet.", "new homelab 12")
+    _, card = await rig.ask(QUESTION)
+    journal.one("lobby: question answered")
+    journal.one("lobby: card for `new` posted")
+    await rig.daemon.reaction(LOBBY, card.id, allow=False)
+    journal.one("lobby: card for `new` dropped by reaction")
+    rig.host.answer = LobbyAnswer("Clean it up.", "rm everything")
+    await rig.ask(QUESTION)
+    journal.one("lobby: proposed command refused: not in the grammar")
+    # What a failing call prints may repeat the question.
+    rig.host.asked_host = stand_in(tmp_path, "cat >&2; echo half of it; exit 1")
+    await rig.ask(QUESTION)
+    journal.one("lobby: question not answered: room-session ask-lobby: exit 1")
+    journal.holds_none_of(QUESTION, "backups", "no room yet", "Clean it up", "rm every", "half of")
 
 
 async def test_journal_settled_prompts_hold_no_text(rig: Rig, journal: Journal) -> None:

@@ -11,7 +11,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 START_TIMEOUT = 300.0
 CALL_TIMEOUT = 30.0
@@ -19,6 +19,8 @@ CALL_TIMEOUT = 30.0
 BRIEF_TIMEOUT = 45.0
 # room-session ends its own check after 40 s at the latest.
 CHECK_TIMEOUT = 60.0
+# A question to the lobby's agent, which waits for a model.
+ASK_TIMEOUT = 180.0
 # room-session's exit code for a repo GitHub says isn't there; 1 is a check that failed.
 NOT_FOUND_EXIT = 4
 
@@ -36,6 +38,15 @@ class HostRoom:
     room: str
     # The pod runs. A room whose pod is gone but whose volume stays is listed as not running.
     running: bool
+
+
+@dataclass(frozen=True)
+class LobbyAnswer:
+    """What the lobby's agent said; it has a text, a command or both."""
+
+    text: str
+    # The lobby command it proposes, not checked against the grammar; None when there is none.
+    command: str | None = None
 
 
 class SessionHost(Protocol):
@@ -60,6 +71,11 @@ class SessionHost(Protocol):
 
     async def list(self) -> dict[str, HostRoom]: ...
 
+    async def ask_lobby(self, message: str, rooms: str) -> LobbyAnswer:
+        """The lobby agent's answer to a message, given the room list. The HostError of a call
+        that failed is logged, so it holds nothing of what was asked or answered."""
+        ...
+
     def available_mb(self) -> int: ...
 
 
@@ -71,20 +87,41 @@ def meminfo_available_mb(path: Path = Path("/proc/meminfo")) -> int:
     raise HostError(f"no MemAvailable in {path}")
 
 
+def _lobby_answer(out: str) -> LobbyAnswer:
+    """Read what `ask-lobby` printed. A blank command is none."""
+    bad = HostError("room-session ask-lobby: the output isn't an answer")
+    try:
+        data: Any = json.loads(out)
+    except (ValueError, RecursionError):
+        raise bad from None
+    if not isinstance(data, dict):
+        raise bad
+    fields = cast(dict[str, Any], data)
+    text, command = fields.get("answer"), fields.get("command")
+    if not isinstance(text, str) or not (command is None or isinstance(command, str)):
+        raise bad
+    text, command = text.strip(), (command or "").strip() or None
+    if not text and command is None:
+        raise HostError("room-session ask-lobby: the answer is empty")
+    return LobbyAnswer(text, command)
+
+
 @dataclass
 class RoomSessionHost:
     command: str = "room-session"
 
-    async def _run(self, *args: str, timeout: float = CALL_TIMEOUT) -> tuple[int, str, str]:
+    async def _run(
+        self, *args: str, timeout: float = CALL_TIMEOUT, stdin: bytes | None = None
+    ) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             self.command,
             *args,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout)
+            out, err = await asyncio.wait_for(proc.communicate(stdin), timeout)
         except TimeoutError:
             proc.kill()
             await proc.wait()
@@ -136,6 +173,15 @@ class RoomSessionHost:
             for r in rows
             if r.get("room")
         }
+
+    async def ask_lobby(self, message: str, rooms: str) -> LobbyAnswer:
+        # On stdin: an argument can be read in the process list. Its stderr stays out of the
+        # error, since it may repeat the message.
+        asked = json.dumps({"message": message, "rooms": rooms}).encode()
+        code, out, _ = await self._run("ask-lobby", timeout=ASK_TIMEOUT, stdin=asked)
+        if code != 0:
+            raise HostError(f"room-session ask-lobby: exit {code}")
+        return _lobby_answer(out)
 
     def available_mb(self) -> int:
         return meminfo_available_mb()
