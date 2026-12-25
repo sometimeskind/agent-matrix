@@ -8,6 +8,7 @@ The homelab's working rooms ([homelab#3249](https://github.com/sometimeskind/hom
 - **`agent-matrix-config`**: writes a session's `mcp.json` and `settings.json` and prints its command line.
 
 - **`agent-matrix-daemon`**: the lobby daemon (homelab#4021, chunk 8 of homelab#3249), the one process that holds `@pilot`'s Matrix connection and links it to the rooms' sessions. Its core is `daemon`, `grammar`, `store` and `host`; its Matrix side is `matrix`.
+- **`agent-matrix-reader`**: a read-only MCP server over GitHub issues and the board, for the lobby's agent (homelab#4487).
 
 The session's container is chunk 7 (homelab#3998).
 
@@ -67,6 +68,37 @@ agent-matrix-daemon --state-dir /var/lib/agent-matrix --homeserver https://matri
 ```
 
 The token comes from `--as-token-file` or `AGENT_MATRIX_AS_TOKEN`, which it removes from its environment once read. It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
+
+## The reader
+
+The lobby's agent (homelab#4487) answers loose questions about issues and the board. It reads text that others can write, so it holds no token and gets no writing tool. It reaches `agent-matrix-reader` over the pod's loopback, from a container of its own, and the reader holds the two tokens. The board's session token can also write, so the limit is the reader's list of tools:
+
+| Tool | Arguments | Gives |
+|------|-----------|-------|
+| `search_issues` | `words`, `repo`, `state` (`open`, `closed` or `all`, the default) | the issues that match, 30 at most; without a `repo`, in every `sometimeskind` repository the token can read |
+| `show_issue` | `number`, `repo` (`sometimeskind/homelab` when left out) | title, state, labels, body and comments |
+| `list_items` | `include_deferred` | the board's `list_items`: the operator's open items |
+| `show_item` | `item_id` | the board's `get_item` |
+
+```sh
+agent-matrix-reader --port 8765 --github-token-file /run/secrets/github-token \
+  --board-url https://board.example/mcp --board-token-file /run/secrets/board-token
+```
+
+| Option | Is |
+|--------|----|
+| `--port` | the port it serves MCP on, over streamable HTTP, at `/mcp`. The address is always `127.0.0.1` |
+| `--github-token-file` | a token that can read issues |
+| `--board-url` | the board's MCP endpoint, on its private route |
+| `--board-token-file` | the board's session token. The reader's session there is `lobby` |
+| `--github-url` | GitHub's REST API, `https://api.github.com` when left out |
+| `--timeout` | how many seconds each request to GitHub or the board may take, 20 when left out |
+
+- **It only reads.** GitHub gets `GET` requests and nothing else. On the board it calls `list_items` and `get_item` only.
+- **Only `sometimeskind`.** A `repo` of another owner is refused, and a redirect isn't followed. A search qualifier among the `words` (`repo:`, `user:`, `OR`) is searched for as text.
+- **Tokens** are read from their files on every call, so a renewed one needs no restart. Neither is in a result, an error or the log. The log names each call's tool and outcome, not its arguments.
+- **A failure is an error.** When GitHub or the board fails or doesn't answer in time, the tool gives an error that says which one, never an empty result.
+- **Long results are cut** at about 40,000 characters, since Claude Code refuses a much longer one, and say so. An issue keeps the start of its body and its newest comments.
 
 ## Starting a session
 
