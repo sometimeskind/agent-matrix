@@ -454,16 +454,18 @@ class Daemon:
         self.store.touch(room.name, room.record.last_message)
         log.info("room %s: session started", room.name)
         text = "The session is ready."
-        if introduce and room.record.issue is not None:
-            text += "\n\n" + await self._brief(room)
+        if introduce and (brief := await self._brief(room)):
+            text += "\n\n" + brief
         await self._notice(room.name, text)
 
     async def _brief(self, room: Room) -> str:
-        """The issue and its open board items; the room works without them."""
+        """What the host has to say about a new room, or nothing; the room works without it."""
         try:
             return await self.host.brief(room.name)
         except (HostError, OSError) as e:
             log.info("room %s: no brief: %s", room.name, e)
+            if room.record.issue is None:
+                return "The room's introduction couldn't be read."
             return f"{self._what(room)}: the issue and its board items couldn't be read."
 
     async def _resume(self, room: Room) -> None:

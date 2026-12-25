@@ -44,6 +44,7 @@ class FakeHost:
     screens: list[str] = field(default_factory=list[str])
     repo_problem: HostError | None = None
     brief_problem: HostError | None = None
+    brief_text: str = "**An issue**: its title"
 
     async def check_repo(self, repo: str) -> None:
         self.calls.append(("check_repo", repo))
@@ -60,7 +61,7 @@ class FakeHost:
         self.calls.append(("brief", room))
         if self.brief_problem:
             raise self.brief_problem
-        return "**An issue**: its title"
+        return self.brief_text
 
     async def stop(self, room: str) -> None:
         self.calls.append(("stop", room))
@@ -244,10 +245,23 @@ async def test_a_brief_that_fails_leaves_the_session_ready(rig: Rig) -> None:
     assert "podman" not in said
 
 
-async def test_a_room_without_an_issue_has_no_brief(rig: Rig) -> None:
+async def test_a_room_without_an_issue_gets_what_the_host_says(rig: Rig) -> None:
+    rig.host.brief_text = "Urgent board items: none."
+    await rig.new("new")
+    assert rig.chat.last("homelab-1").text == "The session is ready.\n\nUrgent board items: none."
+
+
+async def test_an_empty_brief_adds_nothing(rig: Rig) -> None:
+    rig.host.brief_text = ""
     await rig.new("new factory")
     assert rig.chat.last("factory-1").text == "The session is ready."
-    assert not any(c[0] == "brief" for c in rig.host.calls)
+
+
+async def test_a_brief_that_fails_without_an_issue_names_none(rig: Rig) -> None:
+    rig.host.brief_problem = HostError("podman exec: gone")
+    await rig.new("new factory")
+    said = rig.chat.last("factory-1").text
+    assert said == "The session is ready.\n\nThe room's introduction couldn't be read."
 
 
 async def test_new_twice_for_one_issue_is_refused(rig: Rig) -> None:
