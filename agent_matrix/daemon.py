@@ -120,7 +120,9 @@ class Room:
     # replayed permission request that was settled is settled again.
     settled: dict[str, str] = field(default_factory=dict[str, str])
     by_message: dict[str, str] = field(default_factory=dict[str, str])
-    in_turn: bool = False
+    # None when the daemon can't know: after its own restart, and after an interrupt, which no
+    # hook reports. The next hook event settles it.
+    in_turn: bool | None = False
     replied: bool = False
     # The thread of the operator's latest message to the session, where its replies go; None
     # for the main timeline. Kept in memory only: after a restart, replies go to the main
@@ -189,6 +191,7 @@ class Daemon:
                 self.store.forget(name)
                 continue
             room = Room(record, state="running" if listed[name].running else "stopped")
+            room.in_turn = None if room.state == "running" else False
             self.rooms[name] = room
             await self._listen(room)
         for name in listed.keys() - self.rooms.keys():
@@ -258,6 +261,9 @@ class Daemon:
         match cmd:
             case grammar.Status():
                 await self._notice(name, self._status_text(room))
+                return
+            case grammar.Interrupt():
+                await self._interrupt(room)
                 return
             case grammar.StopRoom():
                 if room.state == "running":
@@ -505,7 +511,8 @@ class Daemon:
         now = self.clock()
         parts = [f"The session is {room.state}"]
         if room.state == "running":
-            parts.append("in a turn" if room.in_turn else "waiting for a message")
+            if room.in_turn is not None:
+                parts.append("in a turn" if room.in_turn else "waiting for a message")
             if room.channel is None:
                 parts.append("its channel isn't connected")
         parts.append(f"the last message was {_ago(now - room.record.last_message)} ago")
@@ -561,6 +568,43 @@ class Daemon:
         await self._notice(room.name, "Resuming the session.")
         self._spawn(self._start_session(room))
 
+    async def _interrupt(self, room: Room) -> None:
+        """End the running turn with the host's stop key; the session stays."""
+        if room.state != "running":
+            await self._notice(room.name, f"The session is {room.state}.")
+            return
+        if room.in_turn is False:
+            await self._notice(room.name, "Nothing is running.")
+            return
+        # What the interrupted turn waits for. A turn that starts meanwhile keeps its own.
+        waiting = list(room.pending.values())
+        before, room.in_turn = room.in_turn, None
+        try:
+            await self.host.keys(room.name, "Escape")
+        except HostError as e:
+            if room.in_turn is None:
+                room.in_turn = before
+            log.warning("room %s: interrupt: %s", room.name, e)
+            await self._notice(room.name, f"The turn wasn't interrupted: {e}")
+            return
+        log.info("room %s: turn interrupted (!interrupt)", room.name)
+        for p in waiting:
+            if p.id not in room.pending:
+                continue  # its hook went with the turn
+            if p.kind == "permission":
+                # Denied, so the channel drops it and a replay is denied again.
+                room.settle(p.id, "deny")
+                if room.channel is not None:
+                    frame = {"type": "permission", "request_id": p.id, "behavior": "deny"}
+                    await self._write(room.channel, frame)
+            else:
+                room.settle(p.id, "withdrawn")
+                if p.writer is not None:
+                    p.writer.close()
+        if room.in_turn is None:
+            await self._typing(room.name, False)  # no Stop hook comes for an interrupted turn
+        await self._notice(room.name, "Interrupted. The session waits for your next message.")
+
     async def _stop_session(
         self, room: Room, why: str, cause: Literal["stop", "!stop", "idle"]
     ) -> None:
@@ -588,8 +632,8 @@ class Daemon:
             room.channel.close()
             room.channel = None
         if room.in_turn:
-            room.in_turn = False
             await self._typing(room.name, False)
+        room.in_turn = False
         await self._notice(room.name, text)
 
     async def _check_death(self, room: Room) -> None:
@@ -841,7 +885,7 @@ class Daemon:
             # A session the daemon took for dead is up after all (a host call that failed).
             if not await self._alive(room):
                 return
-            room.state = "running"
+            room.state, room.in_turn = "running", None
         old, room.channel = room.channel, writer
         if old is not None:
             old.close()
