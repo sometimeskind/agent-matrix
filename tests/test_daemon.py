@@ -1063,16 +1063,57 @@ async def test_mode_refuses_other_words_and_a_stopped_session(rig: Rig) -> None:
     assert SHIFT_TAB not in rig.host.calls
 
 
-async def test_mode_with_a_failing_host_is_said(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("works", "now"), [(0, "auto"), (1, "manual")])
+async def test_mode_with_a_failing_key_says_the_mode_now(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, works: int, now: str
+) -> None:
     await rig.new()
     rig.host.screens = list(CYCLE)
+    press = rig.host.keys
 
-    async def fail(room: str, *keys: str) -> None:
+    async def keys(room: str, *keys: str) -> None:
+        if rig.host.calls.count(SHIFT_TAB) >= works:
+            raise HostError("podman exec: gone")
+        await press(room, *keys)
+
+    monkeypatch.setattr(rig.host, "keys", keys)
+    await rig.daemon.room_message(ROOM, "!mode edits")
+    said = rig.chat.last().text
+    assert "couldn't be read or switched: podman exec: gone" in said
+    assert f"The session is in `{now}` mode." in said
+
+
+async def test_mode_with_an_unreadable_screen_is_not_known(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await rig.new()
+
+    async def screen(room: str) -> str:
         raise HostError("podman exec: gone")
 
-    monkeypatch.setattr(rig.host, "keys", fail)
-    await rig.daemon.room_message(ROOM, "!mode manual")
-    assert "couldn't be read or switched" in rig.chat.last().text
+    monkeypatch.setattr(rig.host, "screen", screen)
+    await rig.daemon.room_message(ROOM, "!mode auto")
+    assert "Its mode now isn't known." in rig.chat.last().text
+    assert SHIFT_TAB not in rig.host.calls
+
+
+async def test_mode_names_the_mode_when_a_prompt_opens_part_way(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    rig.host.screens = list(CYCLE)
+    press = rig.host.keys
+
+    async def keys(room: str, *keys: str) -> None:
+        await press(room, *keys)
+        await permission(rig, channel)
+
+    monkeypatch.setattr(rig.host, "keys", keys)
+    await rig.daemon.room_message(ROOM, "!mode edits")
+    assert rig.host.calls.count(SHIFT_TAB) == 1
+    said = rig.chat.last().text
+    assert "settle it first" in said and "in `manual` mode" in said
 
 
 async def test_dead_session_is_noticed(rig: Rig) -> None:

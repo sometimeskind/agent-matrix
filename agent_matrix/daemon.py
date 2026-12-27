@@ -605,10 +605,17 @@ class Daemon:
                 mode = await self._switch_mode(room, mode, want)
         except HostError as e:
             log.warning("room %s: mode: %s", room.name, e)
-            await self._notice(room.name, f"The mode couldn't be read or switched: {e}")
+            # A switch that failed part way has left the mode it began in: read it again.
+            mode = None
+            with contextlib.suppress(HostError):
+                mode = screen_mode(await self.host.screen(room.name))
+            now = f"The session is in `{mode}` mode." if mode else "Its mode now isn't known."
+            await self._notice(room.name, f"The mode couldn't be read or switched: {e}\n{now}")
             return
         if want is not None and room.pending and mode != want:
             text = "Something is open here; settle it first, then send `!mode` again."
+            if mode is not None:
+                text += f" The session is in `{mode}` mode."
         elif mode is None:
             text = "The session's screen shows no mode now, perhaps because a dialog is open."
         elif want is not None and mode != want:
