@@ -12,6 +12,7 @@ Lobby:
 
 Room:
     !status                         what the daemon knows of the session
+    !interrupt                      end the running turn; the session stays
     !stop                           stop the session; the room stays for a resume
     resume                          start a stopped session again
     yes <id> / no <id> [reason]     settle an approval, a question's skip or a plan
@@ -39,8 +40,8 @@ LOBBY_HELP = (
 )
 
 ROOM_HELP = (
-    "In a room: `!status`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]`, and a question's "
-    "number. Anything else goes to the session."
+    "In a room: `!status`, `!interrupt`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]`, and "
+    "a question's number. Anything else goes to the session."
 )
 
 # room-session's rule for a room name (ucore/rooms/room-session.py in homelab).
@@ -141,6 +142,11 @@ class Status:
 
 
 @dataclass(frozen=True)
+class Interrupt:
+    pass
+
+
+@dataclass(frozen=True)
 class StopRoom:
     pass
 
@@ -169,7 +175,7 @@ class Text:
     text: str
 
 
-RoomCommand = Status | StopRoom | Resume | Settle | Numbers | Text
+RoomCommand = Status | Interrupt | StopRoom | Resume | Settle | Numbers | Text
 
 _NUMBERS_RE = re.compile(r"^\d{1,2}(,\d{1,2})*$")
 
@@ -179,6 +185,8 @@ def parse_room(text: str) -> RoomCommand:
     lowered = stripped.lower()
     if lowered == "!status":
         return Status()
+    if lowered == "!interrupt":
+        return Interrupt()
     if lowered == "!stop":
         return StopRoom()
     if lowered == "resume":

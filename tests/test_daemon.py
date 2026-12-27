@@ -909,6 +909,86 @@ async def test_status_stop_and_resume(rig: Rig) -> None:
     assert [c for c in rig.host.calls if c[0] == "start"][-1][1] == ROOM
 
 
+async def start_turn(rig: Rig) -> None:
+    hook = await rig.hook({"type": "event", "event": "UserPromptSubmit", "session_id": "s"})
+    hook.close()
+    async with asyncio.timeout(5):
+        while (ROOM, True) not in rig.chat.typing_log:
+            await asyncio.sleep(0.01)
+
+
+ESCAPE = ("keys", ROOM, "Escape")
+
+
+async def test_interrupt_ends_the_turn_and_keeps_the_session(rig: Rig) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    await start_turn(rig)
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert rig.host.calls.count(ESCAPE) == 1
+    assert ("stop", ROOM) not in rig.host.calls
+    assert rig.chat.typing_log == [(ROOM, True), (ROOM, False)]
+    assert rig.chat.last().notice and "Interrupted" in rig.chat.last().text
+    await rig.daemon.room_message(ROOM, "go on")
+    assert (await channel.recv())["text"] == "go on"
+
+
+async def test_interrupt_without_a_turn_sends_no_key(rig: Rig) -> None:
+    await rig.new()
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert rig.chat.last().text == "Nothing is running."
+    await rig.daemon.room_message(ROOM, "!stop")
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert rig.chat.last().text == "The session is stopped."
+    assert ESCAPE not in rig.host.calls
+
+
+async def test_interrupt_settles_what_is_open(rig: Rig) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    await start_turn(rig)
+    approval = await permission(rig, channel)
+    hook = await rig.hook({"type": "question", "questions": QUESTIONS})
+    await rig.chat.wait(lambda s: "Question" in s.text)
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert await channel.recv() == {**ALLOWED, "behavior": "deny"}
+    assert await hook.reader.read() == b""  # let go without an answer
+    assert not rig.daemon.rooms[ROOM].pending
+    said = len(rig.chat.said)
+    await rig.daemon.reaction(ROOM, approval.id, allow=True)
+    assert len(rig.chat.said) == said
+    await rig.daemon.room_message(ROOM, "yes abcde")
+    assert rig.chat.last().text == "`abcde` was already denied."
+
+
+async def test_interrupt_that_fails_leaves_everything_open(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    await start_turn(rig)
+    await permission(rig, channel)
+
+    async def fail(room: str, *keys: str) -> None:
+        raise HostError("podman exec: gone")
+
+    monkeypatch.setattr(rig.host, "keys", fail)
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert "wasn't interrupted" in rig.chat.last().text
+    assert "abcde" in rig.daemon.rooms[ROOM].pending
+    assert rig.daemon.rooms[ROOM].in_turn is True
+    assert rig.chat.typing_log == [(ROOM, True)]
+
+
+async def test_interrupt_after_a_daemon_restart_sends_the_key(rig: Rig, clock: Clock) -> None:
+    await rig.new()
+    await rig.daemon.close()
+    rig.daemon = Daemon(Store.load(rig.store.root), rig.host, rig.chat, clock=clock)
+    await rig.daemon.start()
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert ESCAPE in rig.host.calls
+
+
 async def test_dead_session_is_noticed(rig: Rig) -> None:
     await rig.new()
     channel = await rig.channel()
