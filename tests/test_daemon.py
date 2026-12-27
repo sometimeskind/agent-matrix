@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from agent_matrix.daemon import LOBBY, Daemon
+from agent_matrix.daemon import LOBBY, Daemon, screen_mode
 from agent_matrix.host import (
     ASK_TIMEOUT,
     HostError,
@@ -94,7 +94,7 @@ class FakeHost:
 
     async def keys(self, room: str, *keys: str) -> None:
         self.calls.append(("keys", room, *keys))
-        if keys == ("Down",) and self.screens:
+        if keys in (("Down",), ("BTab",)) and len(self.screens) > 1:
             self.screens.pop(0)
 
     async def screen(self, room: str) -> str:
@@ -239,7 +239,7 @@ async def rig(short_dir: Path, clock: Clock) -> AsyncIterator[Rig]:
     store = Store.load(short_dir)
     host, chat = FakeHost(), FakeChat()
     daemon = Daemon(
-        store, host, chat, death_grace=0.05, plan_dialog_wait=2.0, clock=clock
+        store, host, chat, death_grace=0.05, plan_dialog_wait=2.0, mode_wait=0.0, clock=clock
     )  # fmt: skip
     await daemon.start()
     yield Rig(daemon, host, chat, store)
@@ -987,6 +987,133 @@ async def test_interrupt_after_a_daemon_restart_sends_the_key(rig: Rig, clock: C
     await rig.daemon.start()
     await rig.daemon.room_message(ROOM, "!interrupt")
     assert ESCAPE in rig.host.calls
+
+
+FOOTERS = {
+    "auto": "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents · /plan to plan first",
+    "manual": "  ⏸ manual mode on · ? for shortcuts · ← for agents",
+    "edits": "  ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt",
+    "plan": "  ⏸ plan mode on (shift+tab to cycle)",
+}
+CYCLE = [f"\u276f \n────\n{FOOTERS[m]}\n\n" for m in ("auto", "manual", "edits", "auto")]
+SHIFT_TAB = ("keys", ROOM, "BTab")
+
+
+def test_the_mode_is_read_from_the_last_line_only() -> None:
+    for mode, footer in FOOTERS.items():
+        assert screen_mode(f"\u276f \n{footer}\n\n") == mode
+    assert screen_mode(FOOTERS["auto"] + "\nDo you want to proceed?\n\u276f 1. Yes") is None
+    assert screen_mode("it said auto mode on") is None
+    assert screen_mode("") is None
+
+
+async def test_mode_is_shown(rig: Rig) -> None:
+    await rig.new()
+    rig.host.screens = [CYCLE[0]]
+    await rig.daemon.room_message(ROOM, "!mode")
+    assert rig.chat.last().notice and rig.chat.last().text == "The session is in `auto` mode."
+    assert SHIFT_TAB not in rig.host.calls
+
+
+@pytest.mark.parametrize(("want", "presses"), [("auto", 0), ("manual", 1), ("edits", 2)])
+async def test_mode_is_switched(rig: Rig, want: str, presses: int) -> None:
+    await rig.new()
+    rig.host.screens = list(CYCLE)
+    await rig.daemon.room_message(ROOM, f"!mode {want}")
+    assert rig.host.calls.count(SHIFT_TAB) == presses
+    assert rig.chat.last().text == f"The session is in `{want}` mode."
+
+
+async def test_mode_sends_no_key_while_something_is_open(rig: Rig) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    await permission(rig, channel)
+    rig.host.screens = list(CYCLE)
+    await rig.daemon.room_message(ROOM, "!mode manual")
+    assert "settle it first" in rig.chat.last().text
+    await rig.daemon.room_message(ROOM, "!mode")
+    assert rig.chat.last().text == "The session is in `auto` mode."
+    assert SHIFT_TAB not in rig.host.calls
+
+
+async def test_mode_sends_no_key_to_a_screen_without_one(rig: Rig) -> None:
+    await rig.new()
+    rig.host.screens = ["Do you want to proceed?\n\u276f 1. Yes"]
+    await rig.daemon.room_message(ROOM, "!mode auto")
+    assert "shows no mode" in rig.chat.last().text
+    assert SHIFT_TAB not in rig.host.calls
+
+
+async def test_mode_never_reached_is_said(rig: Rig) -> None:
+    await rig.new()
+    rig.host.screens = [CYCLE[1]]  # the keys do nothing
+    await rig.daemon.room_message(ROOM, "!mode auto")
+    assert rig.host.calls.count(SHIFT_TAB) == 6
+    assert rig.chat.last().text == "`auto` wasn't reached. The session is in `manual` mode."
+
+
+async def test_mode_refuses_other_words_and_a_stopped_session(rig: Rig) -> None:
+    await rig.new()
+    rig.host.screens = list(CYCLE)
+    await rig.daemon.room_message(ROOM, "!mode plan")
+    assert rig.chat.last().text == "`!mode` takes `auto`, `manual` or `edits`."
+    await rig.daemon.room_message(ROOM, "!stop")
+    await rig.daemon.room_message(ROOM, "!mode auto")
+    assert rig.chat.last().text == "The session is stopped."
+    assert SHIFT_TAB not in rig.host.calls
+
+
+@pytest.mark.parametrize(("works", "now"), [(0, "auto"), (1, "manual")])
+async def test_mode_with_a_failing_key_says_the_mode_now(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, works: int, now: str
+) -> None:
+    await rig.new()
+    rig.host.screens = list(CYCLE)
+    press = rig.host.keys
+
+    async def keys(room: str, *keys: str) -> None:
+        if rig.host.calls.count(SHIFT_TAB) >= works:
+            raise HostError("podman exec: gone")
+        await press(room, *keys)
+
+    monkeypatch.setattr(rig.host, "keys", keys)
+    await rig.daemon.room_message(ROOM, "!mode edits")
+    said = rig.chat.last().text
+    assert "couldn't be read or switched: podman exec: gone" in said
+    assert f"The session is in `{now}` mode." in said
+
+
+async def test_mode_with_an_unreadable_screen_is_not_known(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await rig.new()
+
+    async def screen(room: str) -> str:
+        raise HostError("podman exec: gone")
+
+    monkeypatch.setattr(rig.host, "screen", screen)
+    await rig.daemon.room_message(ROOM, "!mode auto")
+    assert "Its mode now isn't known." in rig.chat.last().text
+    assert SHIFT_TAB not in rig.host.calls
+
+
+async def test_mode_names_the_mode_when_a_prompt_opens_part_way(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    rig.host.screens = list(CYCLE)
+    press = rig.host.keys
+
+    async def keys(room: str, *keys: str) -> None:
+        await press(room, *keys)
+        await permission(rig, channel)
+
+    monkeypatch.setattr(rig.host, "keys", keys)
+    await rig.daemon.room_message(ROOM, "!mode edits")
+    assert rig.host.calls.count(SHIFT_TAB) == 1
+    said = rig.chat.last().text
+    assert "settle it first" in said and "in `manual` mode" in said
 
 
 async def test_dead_session_is_noticed(rig: Rig) -> None:
