@@ -72,6 +72,24 @@ PLAN_OPTION = re.compile(r"manually approve", re.IGNORECASE)
 POINTER = re.compile("^\\s*\u276f\\s*(?:\\d+\\.\\s*)?(.+?)\\s*$", re.MULTILINE)
 MAX_MOVES = 6
 
+# The permission mode, as Claude Code 2.1.358 names it on the screen's last line. A dialog
+# takes that line's place, and shift+tab can answer one, so without the line no key is sent.
+MODE_LINE = re.compile(
+    "^\\s*[\u23f5\u23f8]+\\s*(auto mode|manual mode|accept edits|plan mode) on\\b", re.IGNORECASE
+)
+MODE_NAMES = {"auto mode": "auto", "manual mode": "manual", "accept edits": "edits",
+              "plan mode": "plan"}  # fmt: skip
+MODE_KEY = "BTab"  # shift+tab, as tmux names it
+MODE_PRESSES = 6  # over one cycle, since a key can be lost
+MODE_WAIT = 2.0  # for the screen to show what a key did
+
+
+def screen_mode(screen: str) -> str | None:
+    """The permission mode on the screen's last line; None when it shows none."""
+    lines = [line for line in screen.splitlines() if line.strip()]
+    m = MODE_LINE.match(lines[-1]) if lines else None
+    return MODE_NAMES[m.group(1).lower()] if m else None
+
 
 class Chat(Protocol):
     """The chat side. `room` is a room's name or LOBBY."""
@@ -162,6 +180,7 @@ class Daemon:
         idle_limit: float = IDLE_LIMIT,
         death_grace: float = DEATH_GRACE,
         plan_dialog_wait: float = PLAN_DIALOG_WAIT,
+        mode_wait: float = MODE_WAIT,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
@@ -172,6 +191,7 @@ class Daemon:
         self.idle_limit = idle_limit
         self.death_grace = death_grace
         self.plan_dialog_wait = plan_dialog_wait
+        self.mode_wait = mode_wait
         self.clock = clock
         self.rooms: dict[str, Room] = {}
         # The lobby question asked last, which is being answered until the task is done.
@@ -261,6 +281,9 @@ class Daemon:
         match cmd:
             case grammar.Status():
                 await self._notice(name, self._status_text(room))
+                return
+            case grammar.Mode(want=want):
+                await self._mode(room, want)
                 return
             case grammar.Interrupt():
                 await self._interrupt(room)
@@ -567,6 +590,50 @@ class Daemon:
         log.info("room %s: resuming the session", room.name)
         await self._notice(room.name, "Resuming the session.")
         self._spawn(self._start_session(room))
+
+    async def _mode(self, room: Room, want: str | None) -> None:
+        """Say the session's permission mode, or switch it with shift+tab, read from the screen."""
+        if want is not None and want not in grammar.MODES:
+            await self._notice(room.name, "`!mode` takes `auto`, `manual` or `edits`.")
+            return
+        if room.state != "running":
+            await self._notice(room.name, f"The session is {room.state}.")
+            return
+        try:
+            mode = screen_mode(await self.host.screen(room.name))
+            if want is not None and mode != want:
+                mode = await self._switch_mode(room, mode, want)
+        except HostError as e:
+            log.warning("room %s: mode: %s", room.name, e)
+            await self._notice(room.name, f"The mode couldn't be read or switched: {e}")
+            return
+        if want is not None and room.pending and mode != want:
+            text = "Something is open here; settle it first, then send `!mode` again."
+        elif mode is None:
+            text = "The session's screen shows no mode now, perhaps because a dialog is open."
+        elif want is not None and mode != want:
+            text = f"`{want}` wasn't reached. The session is in `{mode}` mode."
+        else:
+            text = f"The session is in `{mode}` mode."
+        await self._notice(room.name, text)
+
+    async def _switch_mode(self, room: Room, mode: str | None, want: str) -> str | None:
+        """Press shift+tab until the screen shows `want`; gives the mode it ended in. It stops
+        when a prompt opens or the screen shows no mode: the key could answer a dialog."""
+        for _ in range(MODE_PRESSES):
+            if mode is None or mode == want or room.pending:
+                break
+            before = mode
+            await self.host.keys(room.name, MODE_KEY)
+            deadline = time.monotonic() + self.mode_wait
+            while True:
+                mode = screen_mode(await self.host.screen(room.name))
+                if mode != before or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.2)
+        if mode == want:
+            log.info("room %s: mode %s (!mode)", room.name, mode)
+        return mode
 
     async def _interrupt(self, room: Room) -> None:
         """End the running turn with the host's stop key; the session stays."""

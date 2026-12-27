@@ -12,6 +12,7 @@ Lobby:
 
 Room:
     !status                         what the daemon knows of the session
+    !mode [auto|manual|edits]       show the session's permission mode, or switch it
     !interrupt                      end the running turn; the session stays
     !stop                           stop the session; the room stays for a resume
     resume                          start a stopped session again
@@ -40,8 +41,8 @@ LOBBY_HELP = (
 )
 
 ROOM_HELP = (
-    "In a room: `!status`, `!interrupt`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]`, and "
-    "a question's number. Anything else goes to the session."
+    "In a room: `!status`, `!mode [auto|manual|edits]`, `!interrupt`, `!stop`, `resume`, "
+    "`yes <id>` / `no <id> [reason]`, and a question's number. Anything else goes to the session."
 )
 
 # room-session's rule for a room name (ucore/rooms/room-session.py in homelab).
@@ -141,6 +142,17 @@ class Status:
     pass
 
 
+# The modes shift+tab reaches in a room's session. Plan mode isn't one of them.
+MODES = ("auto", "manual", "edits")
+
+
+@dataclass(frozen=True)
+class Mode:
+    """Show the permission mode, or switch to `want`: one of MODES, or a word that isn't."""
+
+    want: str | None = None
+
+
 @dataclass(frozen=True)
 class Interrupt:
     pass
@@ -175,7 +187,7 @@ class Text:
     text: str
 
 
-RoomCommand = Status | Interrupt | StopRoom | Resume | Settle | Numbers | Text
+RoomCommand = Status | Mode | Interrupt | StopRoom | Resume | Settle | Numbers | Text
 
 _NUMBERS_RE = re.compile(r"^\d{1,2}(,\d{1,2})*$")
 
@@ -185,6 +197,8 @@ def parse_room(text: str) -> RoomCommand:
     lowered = stripped.lower()
     if lowered == "!status":
         return Status()
+    if lowered.split()[:1] == ["!mode"]:
+        return Mode(lowered.removeprefix("!mode").strip() or None)
     if lowered == "!interrupt":
         return Interrupt()
     if lowered == "!stop":

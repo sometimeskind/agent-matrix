@@ -28,7 +28,7 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 
 **The lobby** takes `new [repo] [issue] [harness]`, `list`, `stop <room>` and `join <room>` (`grammar.py`). The repo is `homelab` when left out: `new 1224` or `new`. A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue. `join` invites the operator, and only the operator, back into a room of the map they left (homelab#4050); the session isn't touched. No model reads a command. Any other message is a question for [the lobby's agent](#the-lobbys-agent).
 
-**A room** takes `!status`, `!interrupt`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]` and a question's numbers. Anything else goes to the session.
+**A room** takes `!status`, `!mode [auto|manual|edits]`, `!interrupt`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]` and a question's numbers. Anything else goes to the session.
 
 **What it decides:**
 
@@ -36,6 +36,7 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 - A permission's answer that doesn't reach the channel leaves it open. A replayed request that was settled gets its answer again, not a new message.
 - A plan is allowed by the dialog's keys, read from the screen (`Yes, manually approve edits`), and denied through the hook with the operator's reason.
 - A turn's typing indicator runs from `UserPromptSubmit` to `Stop`. A turn that ends without a `reply` posts its last message.
+- `!mode` says the session's permission mode, read from the screen's last line. With a mode it presses shift+tab until the screen shows that one (homelab#4615). It sends no key while something is open in the room or the screen shows no mode, since shift+tab can answer a dialog. Plan mode is shown but can't be asked for: shift+tab doesn't reach it in a session started in auto.
 - `!interrupt` ends the running turn with the host's stop key (`room-session key <room> Escape`) and keeps the session (homelab#4608). No `Stop` hook comes for an interrupted turn, so the daemon ends the typing indicator itself. An approval open at that moment is denied, and a question or a plan is withdrawn. With no turn running it sends no key; when the daemon can't know (after its own restart, or an earlier interrupt) it does.
 - **Threads** (homelab#4062): the session's replies, and a turn's unreplied last message, go in the thread of the operator's latest message to the session, until the operator sends it one in the main timeline. Approvals, questions, plans and notices stay in the main timeline. A command, `yes <id>` / `no <id>`, a question's numbers and a reaction work from anywhere and don't move the replies. The session is told nothing of threads, and the protocol is unchanged. The thread is kept in memory only: after a daemon restart, replies go to the main timeline until the next message.
 - At most four live sessions; no `new` or `resume` under 1536 MB available; a session with no message for 24 hours is stopped. A second `new` for one repo and issue is refused with the existing room's name.
