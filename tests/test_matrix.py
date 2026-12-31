@@ -13,7 +13,7 @@ from typing import Any
 import httpx2
 import pytest
 
-from agent_matrix.daemon import LOBBY, Daemon
+from agent_matrix.daemon import LOBBY, OPERATIONS, Daemon
 from agent_matrix.host import LobbyAnswer
 from agent_matrix.matrix import MatrixChat, MatrixConfig, MatrixError, reaction_verdict, render
 from agent_matrix.store import RoomRecord, Store
@@ -22,6 +22,7 @@ from tests.test_daemon import FakeHost
 
 BOT = "@pilot:example.org"
 OPERATOR = "@tom:example.org"
+BOARD = "@factory:example.org"
 TOKEN = "as-secret"
 
 
@@ -41,6 +42,8 @@ class FakeMatrix:
     rooms: int = 0
     events: dict[str, str] = field(default_factory=dict[str, str])  # txn -> event id
     membership: str = "join"  # the operator's, in every room
+    aliases: dict[str, str] = field(default_factory=dict[str, str])  # alias -> room ID
+    creator: str = "@pilot:example.org"  # every room's
 
     def sent(self, kind: str = "send") -> list[Request]:
         return [r for r in self.requests if f"/{kind}/" in r.path]
@@ -78,8 +81,23 @@ class FakeMatrix:
             if BOT in users:
                 error = f"Creator user {BOT} must not appear in content.users"
                 return httpx2.Response(400, json={"errcode": "M_UNKNOWN", "error": error})
+            local = body.get("room_alias_name")
+            alias = f"#{local}:example.org"
+            if alias in self.aliases:
+                return httpx2.Response(400, json={"errcode": "M_ROOM_IN_USE", "error": "taken"})
             self.rooms += 1
-            return httpx2.Response(200, json={"room_id": f"!r{self.rooms}:example.org"})
+            room_id = f"!r{self.rooms}:example.org"
+            if local is not None:
+                self.aliases[alias] = room_id
+            return httpx2.Response(200, json={"room_id": room_id})
+        if path.startswith("/directory/room/"):
+            found = self.aliases.get(path.removeprefix("/directory/room/"))
+            if found is None:
+                return httpx2.Response(404, json={"errcode": "M_NOT_FOUND", "error": "none"})
+            return httpx2.Response(200, json={"room_id": found, "servers": ["example.org"]})
+        if path.endswith("/state/m.room.create"):
+            assert params["format"] == "event"
+            return httpx2.Response(200, json={"type": "m.room.create", "sender": self.creator})
         if "/state/m.room.member/" in path:
             return httpx2.Response(200, json={"membership": self.membership})
         if "/send/" in path:
@@ -127,7 +145,7 @@ async def chat(short_dir: Path, server: FakeMatrix, clock: Clock) -> AsyncIterat
 
 def make_chat(store: Store, server: FakeMatrix, clock: Clock) -> MatrixChat:
     return MatrixChat(
-        MatrixConfig("https://matrix.example.org", BOT, OPERATOR, TOKEN),
+        MatrixConfig("https://matrix.example.org", BOT, OPERATOR, TOKEN, BOARD),
         store,
         transport=httpx2.MockTransport(server.handle),
         retry_base=0.01,
@@ -212,6 +230,58 @@ async def test_invite_brings_only_the_operator_back(chat: MatrixChat, server: Fa
     ]
     with pytest.raises(MatrixError, match="no Matrix room"):
         await chat.invite("homelab-99")
+
+
+STANDING = RoomRecord(OPERATIONS, "sometimeskind/homelab", None, "claude")
+
+
+def created(server: FakeMatrix) -> list[dict[str, Any]]:
+    return [r.body for r in server.requests if r.path == "/createRoom"]
+
+
+async def test_the_standing_room_has_an_alias_and_the_boards_bot(
+    chat: MatrixChat, server: FakeMatrix
+) -> None:
+    await chat.setup()
+    await chat.make_room(STANDING)
+    made = created(server)[-1]
+    assert (made["name"], made["room_alias_name"]) == ("Operations", "operations")
+    assert made["invite"] == [OPERATOR, BOARD]
+    assert made["power_level_content_override"]["users"] == {OPERATOR: 100}
+    assert made["initial_state"][0]["state_key"] == "!r1:example.org"
+    assert chat.store.meta["room:operations:matrix"] == "!r3:example.org"
+
+    again = make_chat(Store.load(chat.store.root), server, Clock())
+    n = len(server.requests)
+    await again.make_room(STANDING)
+    await again.close()
+    assert len(server.requests) == n
+    # No other room invites the board's bot or has an alias.
+    await chat.make_room(RoomRecord("homelab-12", "sometimeskind/homelab", 12, "claude"))
+    assert created(server)[-1]["invite"] == [OPERATOR]
+    assert "room_alias_name" not in created(server)[-1]
+
+
+async def test_a_standing_room_whose_id_was_lost_is_found_by_its_alias(
+    chat: MatrixChat, server: FakeMatrix
+) -> None:
+    await chat.setup()
+    await chat.make_room(STANDING)
+    del chat.store.meta["room:operations:matrix"]
+    await chat.make_room(STANDING)
+    assert server.rooms == 3
+    assert chat.store.meta["room:operations:matrix"] == "!r3:example.org"
+
+
+async def test_another_accounts_room_under_the_alias_is_not_taken(
+    chat: MatrixChat, server: FakeMatrix
+) -> None:
+    await chat.setup()
+    server.aliases["#operations:example.org"] = "!theirs:example.org"
+    server.creator = "@eve:example.org"
+    with pytest.raises(MatrixError, match="M_ROOM_IN_USE"):
+        await chat.make_room(STANDING)
+    assert "room:operations:matrix" not in chat.store.meta
 
 
 # --- sends ------------------------------------------------------------------------------------
@@ -397,6 +467,35 @@ async def test_new_from_the_lobby_end_to_end(
         assert ("!r2:example.org", "m.notice", made) in bodies
         ready = "The session is ready.\n\n**An issue**: its title"
         assert (room_id, "m.notice", ready) in bodies
+    finally:
+        await daemon.close()
+
+
+async def test_the_standing_room_hears_the_operator_only_end_to_end(
+    chat: MatrixChat, server: FakeMatrix, clock: Clock
+) -> None:
+    host = FakeHost(memory_mb=1000)
+    daemon = Daemon(chat.store, host, chat, operations=True, clock=clock)
+    await chat.setup()
+    await daemon.start()
+    try:
+        room = chat.store.meta["room:operations:matrix"]
+        await chat.sync_once(daemon)
+        server.syncs = [
+            batch(1, {room: [event("from the board", sender=BOARD)]}),
+            batch(2, {room: [event("from the operator")]}),
+        ]
+        await chat.sync_once(daemon, timeout_ms=0)
+        await chat.drain()
+        assert daemon.rooms[OPERATIONS].delivery is None
+        await chat.sync_once(daemon, timeout_ms=0)
+        await chat.drain()
+        delivery = daemon.rooms[OPERATIONS].delivery
+        assert delivery is not None
+        await delivery
+        said = server.messages()[-1]
+        assert (said["room"], said["msgtype"]) == (room, "m.notice")
+        assert said["body"].endswith("Your message wasn't delivered.")
     finally:
         await daemon.close()
 

@@ -15,7 +15,14 @@ from typing import Any
 
 import pytest
 
-from agent_matrix.daemon import LOBBY, MAX_WATCHES, WATCH_INTERVAL, Daemon, screen_mode
+from agent_matrix.daemon import (
+    LOBBY,
+    MAX_WATCHES,
+    OPERATIONS,
+    WATCH_INTERVAL,
+    Daemon,
+    screen_mode,
+)
 from agent_matrix.host import (
     ASK_TIMEOUT,
     HostError,
@@ -143,6 +150,7 @@ class FakeChat:
     joined: set[str] = field(default_factory=set[str])
     invites: list[str] = field(default_factory=list[str])
     fail_invite: str | None = None
+    fail_make: str | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def say(
@@ -157,6 +165,8 @@ class FakeChat:
         self.typing_log.append((room, on))
 
     async def make_room(self, record: RoomRecord) -> None:
+        if self.fail_make:
+            raise RuntimeError(self.fail_make)
         self.made.append(record.name)
         self.joined.add(record.name)
 
@@ -1181,6 +1191,193 @@ async def test_restart_keeps_sessions_and_forgets_removed_rooms(rig: Rig, clock:
         assert (await channel.recv())["text"] == "still there?"
     finally:
         await daemon.close()
+
+
+# --- the standing room ------------------------------------------------------------------------
+
+STARTED = ("start", OPERATIONS, "sometimeskind/homelab", "claude", "")
+
+
+async def restart(rig: Rig, clock: Clock, *, operations: bool = True) -> None:
+    """Another daemon on the same volume, host and chat."""
+    await rig.daemon.close()
+    rig.store = Store.load(rig.store.root)
+    rig.daemon = Daemon(
+        rig.store,
+        rig.host,
+        rig.chat,
+        operations=operations,
+        death_grace=0.05,
+        connect_wait=5.0,
+        clock=clock,
+    )
+    await rig.daemon.start()
+
+
+@pytest.fixture
+async def ops(rig: Rig, clock: Clock) -> AsyncIterator[Rig]:
+    """The daemon after its first start with the setting."""
+    await restart(rig, clock)
+    yield rig
+    await rig.daemon.close()
+
+
+def notices(rig: Rig) -> list[str]:
+    return [s.text for s in rig.chat.said if s.room == OPERATIONS and s.notice]
+
+
+async def undelivered(rig: Rig) -> str:
+    said = await rig.chat.wait(lambda s: "delivered" in s.text)
+    assert said.room == OPERATIONS and said.notice
+    return said.text
+
+
+async def test_the_standing_room_is_made_once_and_kept(ops: Rig, clock: Clock) -> None:
+    assert ops.chat.made == [OPERATIONS]
+    record = ops.store.rooms[OPERATIONS]
+    assert (record.repo, record.issue) == ("sometimeskind/homelab", None)
+    said = list(ops.chat.said)
+    token = ops.store.token(OPERATIONS)
+    # The host has nothing for it: its session never started.
+    await ops.daemon.reconcile()
+    await restart(ops, clock)
+    assert ops.chat.made == [OPERATIONS] and ops.chat.said == said
+    assert ops.daemon.rooms[OPERATIONS].state == "stopped"
+    assert ops.store.token(OPERATIONS) == token
+    # Without the setting a room that was made stays.
+    await restart(ops, clock, operations=False)
+    assert list(ops.daemon.rooms) == [OPERATIONS]
+
+
+async def test_without_the_setting_there_is_no_standing_room(rig: Rig, clock: Clock) -> None:
+    await restart(rig, clock, operations=False)
+    assert rig.chat.made == [] and rig.daemon.rooms == {} and rig.chat.said == []
+    await rig.daemon.close()
+
+
+async def test_a_standing_room_that_cant_be_made_costs_no_other(rig: Rig, clock: Clock) -> None:
+    await rig.new()
+    rig.chat.fail_make = "403 no"
+    await restart(rig, clock)
+    assert list(rig.daemon.rooms) == [ROOM] and list(rig.store.rooms) == [ROOM]
+    assert rig.chat.last(LOBBY).text == "The `operations` room wasn't made: 403 no"
+    rig.chat.fail_make = None
+    await restart(rig, clock)
+    assert set(rig.daemon.rooms) == {ROOM, OPERATIONS}
+    await rig.daemon.close()
+
+
+async def test_a_message_starts_the_stopped_session_and_is_delivered_once(ops: Rig) -> None:
+    await ops.daemon.room_message(OPERATIONS, "what broke?", thread="$root")
+    await ops.daemon.room_message(OPERATIONS, "and when?")
+    await ops.chat.wait(lambda s: s.text == "The session is ready.")
+    # Running, but not connected yet: a message still waits behind the others.
+    await ops.daemon.room_message(OPERATIONS, "and why?")
+    channel = await ops.channel(OPERATIONS)
+    for text in ("what broke?", "and when?", "and why?"):
+        assert await channel.recv() == {"type": "message", "text": text, "chat_id": OPERATIONS}
+    delivery = ops.daemon.rooms[OPERATIONS].delivery
+    assert delivery is not None
+    await delivery
+    await ops.daemon.room_message(OPERATIONS, "thanks")
+    assert (await channel.recv())["text"] == "thanks"
+    assert ops.host.calls.count(STARTED) == 1
+    assert not [n for n in notices(ops) if "delivered" in n or "`resume`" in n]
+
+
+async def test_the_reply_goes_in_the_waiting_messages_thread(ops: Rig) -> None:
+    await ops.daemon.room_message(OPERATIONS, "what broke?", thread="$root")
+    await ops.chat.wait(lambda s: s.text == "The session is ready.")
+    channel = await ops.channel(OPERATIONS)
+    assert (await channel.recv())["text"] == "what broke?"
+    await channel.send({"type": "reply", "text": "the proxy", "chat_id": OPERATIONS})
+    said = await ops.chat.wait(lambda s: s.text == "the proxy")
+    assert said.thread == "$root" and not said.notice
+
+
+async def test_the_standing_session_starts_beside_four_and_takes_no_place(ops: Rig) -> None:
+    for n in range(3):
+        await ops.new(f"new homelab {n + 1}")
+    await ops.daemon.room_message(OPERATIONS, "hello")
+    channel = await ops.channel(OPERATIONS)
+    assert (await channel.recv())["text"] == "hello"
+    await ops.new("new homelab 4")  # the fourth that counts
+    await ops.daemon.lobby("new homelab 5")
+    assert "4 sessions are live" in ops.chat.last(LOBBY).text
+    for how in ("resume", "hello again"):
+        before = ops.host.calls.count(STARTED)
+        await ops.daemon.lobby(f"stop {OPERATIONS}")
+        await ops.daemon.room_message(OPERATIONS, how)
+        async with asyncio.timeout(5):
+            while ops.daemon.rooms[OPERATIONS].state != "running":
+                await asyncio.sleep(0.01)
+        assert ops.host.calls.count(STARTED) == before + 1
+
+
+async def test_under_the_memory_floor_the_standing_room_says_so(ops: Rig) -> None:
+    ops.host.memory_mb = 1000
+    await ops.daemon.room_message(OPERATIONS, "hello")
+    text = await undelivered(ops)
+    assert text.startswith("Only 1000 MB") and text.endswith("Your message wasn't delivered.")
+    assert STARTED not in ops.host.calls
+    assert ops.daemon.rooms[OPERATIONS].state == "stopped"
+    # What was given up isn't delivered later.
+    ops.host.memory_mb = 4000
+    await ops.daemon.room_message(OPERATIONS, "once more")
+    channel = await ops.channel(OPERATIONS)
+    assert (await channel.recv())["text"] == "once more"
+
+
+async def test_a_standing_session_that_doesnt_start_delivers_nothing(ops: Rig) -> None:
+    ops.host.fail_start = "no image localhost/room-session:latest"
+    await ops.daemon.room_message(OPERATIONS, "hello")
+    await ops.daemon.room_message(OPERATIONS, "are you there?")
+    assert "Your last 2 messages weren't delivered." in await undelivered(ops)
+    assert "The session didn't start: no image localhost/room-session:latest" in notices(ops)
+
+
+async def test_a_standing_session_that_doesnt_connect_delivers_nothing(ops: Rig) -> None:
+    ops.daemon.connect_wait = 0.2
+    await ops.daemon.room_message(OPERATIONS, "hello")
+    text = await undelivered(ops)
+    assert text == "The session didn't connect. Your message wasn't delivered."
+
+
+async def test_a_daemon_that_stops_says_what_it_didnt_deliver(ops: Rig) -> None:
+    await ops.daemon.room_message(OPERATIONS, "hello")
+    await ops.daemon.close()
+    assert notices(ops)[-1] == "The daemon is stopping. Your message wasn't delivered."
+
+
+async def test_the_idle_stop_holds_for_the_standing_session(ops: Rig, clock: Clock) -> None:
+    await ops.daemon.room_message(OPERATIONS, "hello")
+    channel = await ops.channel(OPERATIONS)
+    assert (await channel.recv())["text"] == "hello"
+    clock.now += 25 * 3600
+    await ops.daemon.reconcile()
+    assert ("stop", OPERATIONS) in ops.host.calls
+    assert ops.daemon.rooms[OPERATIONS].state == "stopped"
+    assert notices(ops)[-1].endswith("A message here starts it again.")
+    # Its volume is cleaned up one day: the room stays, and starts again.
+    del ops.host.running[OPERATIONS]
+    await ops.daemon.reconcile()
+    await ops.daemon.room_message(OPERATIONS, "back again")
+    channel = await ops.channel(OPERATIONS)
+    assert (await channel.recv())["text"] == "back again"
+
+
+async def test_the_journal_holds_no_waiting_message(ops: Rig, journal: Journal) -> None:
+    ops.host.memory_mb = 1000
+    await ops.daemon.room_message(OPERATIONS, "what broke?")
+    await undelivered(ops)
+    journal.one("room operations: 1 waiting message(s) not delivered")
+    ops.host.memory_mb = 4000
+    await ops.daemon.room_message(OPERATIONS, "what broke now?")
+    channel = await ops.channel(OPERATIONS)
+    assert (await channel.recv())["text"] == "what broke now?"
+    journal.one("room operations: starting the session for a message")
+    journal.holds_none_of("what broke")
+    assert "what broke" not in ops.store.state_file.read_text()
 
 
 # --- watched pull requests --------------------------------------------------------------------
