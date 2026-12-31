@@ -3,10 +3,12 @@
 The bot is an application service with no URL (homelab docs/matrix/README.md, The bots): every
 request carries the registration's `as_token` and `?user_id=<the bot>`, and the bot polls
 `/sync` like any client. It makes its own rooms and invites the operator; nobody else is
-invited, and only the operator's messages and reactions are passed on.
+invited, except the board's bot to the standing room, and only the operator's messages and
+reactions are passed on.
 
 - **Rooms**: a Space ("Working rooms"), the lobby in it, and a room per session in it. Their IDs
-  are kept in the store's `meta`, so a restart finds them again.
+  are kept in the store's `meta`, so a restart finds them again. The standing room, Operations,
+  also has an alias, by which the board's bot finds it.
 - **Sends** are retried with backoff while Matrix is unreachable or answers 5xx or 429, under
   the same transaction ID, so a retry never posts twice. One room's sends keep their order.
 - **Push**: replies, approvals and questions, and the lobby agent's answers and cards, are
@@ -35,7 +37,7 @@ from urllib.parse import quote
 import httpx2
 from markdown_it import MarkdownIt
 
-from agent_matrix.daemon import LOBBY
+from agent_matrix.daemon import LOBBY, OPERATIONS
 from agent_matrix.store import RoomRecord, Store
 
 log = logging.getLogger("agent_matrix.matrix")
@@ -83,6 +85,8 @@ class MatrixConfig:
     user_id: str
     operator: str
     as_token: str
+    # The board's bot, invited to the standing room; None where there is no such room.
+    board_bot: str | None = None
 
     @property
     def server_name(self) -> str:
@@ -207,21 +211,34 @@ class MatrixChat:
                 "The lobby takes `new [repo] [issue]`, `list`, `stop <room>` and `join <room>`.",
             )
 
-    async def _make_in_space(self, name: str, topic: str) -> str:
+    async def _make_in_space(
+        self, name: str, topic: str, *, alias: str | None = None, invite: tuple[str, ...] = ()
+    ) -> str:
+        """Make a room in the Space, inviting the operator and `invite`, and give its ID. With an
+        alias (its local part), a room the bot made under it before is taken instead: its ID was
+        never kept, since the answer was lost or the daemon ended first."""
         space = self.store.meta["space"]
-        made = await self.request("POST", "/createRoom", {
+        body: dict[str, Any] = {
             "name": name,
             "topic": topic,
             "preset": "private_chat",
-            "invite": [self.config.operator],
+            "invite": [self.config.operator, *invite],
             "power_level_content_override": self._power(),
             "initial_state": [{
                 "type": "m.space.parent",
                 "state_key": space,
                 "content": {"via": [self.config.server_name], "canonical": True},
             }],
-        })  # fmt: skip
-        room_id: str = made["room_id"]
+        }  # fmt: skip
+        if alias is not None:
+            body["room_alias_name"] = alias
+        try:
+            room_id: str = (await self.request("POST", "/createRoom", body))["room_id"]
+        except MatrixError:
+            found = await self._own_room(alias) if alias is not None else None
+            if found is None:
+                raise
+            room_id = found
         await self.request(
             "PUT",
             f"/rooms/{quote(space)}/state/m.space.child/{quote(room_id)}",
@@ -229,11 +246,35 @@ class MatrixChat:
         )
         return room_id
 
+    async def _own_room(self, alias: str) -> str | None:
+        """The room under an alias, if the bot itself made it."""
+        full = f"#{alias}:{self.config.server_name}"
+        try:
+            found = await self.request("GET", f"/directory/room/{quote(full)}")
+            room_id = str(found.get("room_id"))
+            create = f"/rooms/{quote(room_id)}/state/m.room.create"
+            created = await self.request("GET", create, params={"format": "event"})
+        except MatrixError:
+            return None
+        return room_id if created.get("sender") == self.config.user_id else None
+
     async def make_room(self, record: RoomRecord) -> None:
-        what = f"{record.repo}#{record.issue}" if record.issue is not None else record.repo
-        topic = f"Working room for {what} ({record.harness})"
-        room_id = await self._make_in_space(record.name, topic)
-        self.store.meta[f"room:{record.name}:matrix"] = room_id
+        key = f"room:{record.name}:matrix"
+        if record.name == OPERATIONS:
+            if key in self.store.meta:
+                return
+            board = self.config.board_bot
+            room_id = await self._make_in_space(
+                "Operations",
+                f"The board's posts, and a session on {record.repo} to talk about them",
+                alias=OPERATIONS,
+                invite=(board,) if board else (),
+            )
+        else:
+            what = f"{record.repo}#{record.issue}" if record.issue is not None else record.repo
+            topic = f"Working room for {what} ({record.harness})"
+            room_id = await self._make_in_space(record.name, topic)
+        self.store.meta[key] = room_id
         self.store.save()
 
     async def invite(self, room: str) -> bool:

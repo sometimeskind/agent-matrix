@@ -32,6 +32,9 @@ What the core decides:
   no text from the pull request.
 - A restart of the daemon stops no session: the room map comes back from the volume and the
   host's list, each channel reconnects and replays its open approvals.
+- One room may be standing, Operations: made once at start and never forgotten, outside the
+  live-session limit (the memory floor and the idle limit hold). A message to its stopped session
+  starts it and is delivered once it is up, or the room says why it wasn't.
 
 Each thing the core does to a room is one INFO line, naming the room and the cause, so a room's
 history can be read in the journal. No line holds message text: rooms are personal data.
@@ -60,11 +63,15 @@ from agent_matrix.store import RoomRecord, Store, StoreError, Watch
 log = logging.getLogger("agent_matrix.daemon")
 
 LOBBY = "lobby"  # never a room's name: those always have a dash
+OPERATIONS = "operations"  # the standing room's name, which no `new` can give for the same reason
+OPERATIONS_REPO = f"{grammar.OWNER}/{grammar.DEFAULT_REPO}"
 
 MAX_LIVE = 4
 MEMORY_FLOOR_MB = 1536  # the dispatcher's own floor on pilot
 IDLE_LIMIT = 24 * 3600.0
 DEATH_GRACE = 15.0  # the channel reconnects in about 6 s after a daemon restart
+CONNECT_WAIT = 60.0  # for a started session's channel, before a waiting message is given up
+CLOSE_WAIT = 5.0  # for the notices that a daemon that stops still sends
 PLAN_DIALOG_WAIT = 20.0
 KEEP_SETTLED = 100
 MAX_WATCHES = 5  # pull requests, in one room
@@ -110,7 +117,8 @@ class Chat(Protocol):
     async def typing(self, room: str, on: bool) -> None: ...
 
     async def make_room(self, record: RoomRecord) -> None:
-        """Make the room's chat room and invite the operator."""
+        """Make the room's chat room and invite the operator. The standing room's is made once:
+        when there is one already, this does nothing."""
         ...
 
     async def invite(self, room: str) -> bool:
@@ -156,10 +164,24 @@ class Room:
     watches_due: bool = False
     # Held while the room's watches are checked, so two checks never tell one event twice.
     checking: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The standing room only: the operator's messages, each with its thread, that wait for the
+    # session to be up, and the task that hands them over. In memory only, as all message text.
+    waiting: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
+    delivery: asyncio.Task[Any] | None = None
 
     @property
     def name(self) -> str:
         return self.record.name
+
+    @property
+    def standing(self) -> bool:
+        return self.record.name == OPERATIONS
+
+    @property
+    def again(self) -> str:
+        """How the operator starts the stopped session."""
+        how = "A message here" if self.standing else "`resume`"
+        return f"{how} starts it again."
 
     def listener(self) -> asyncio.StreamWriter | None:
         """The channel of a session that runs; None when nothing would hear the daemon."""
@@ -189,10 +211,12 @@ class Daemon:
         host: SessionHost,
         chat: Chat,
         *,
+        operations: bool = False,
         max_live: int = MAX_LIVE,
         memory_floor_mb: int = MEMORY_FLOOR_MB,
         idle_limit: float = IDLE_LIMIT,
         death_grace: float = DEATH_GRACE,
+        connect_wait: float = CONNECT_WAIT,
         plan_dialog_wait: float = PLAN_DIALOG_WAIT,
         mode_wait: float = MODE_WAIT,
         clock: Callable[[], float] = time.time,
@@ -200,10 +224,13 @@ class Daemon:
         self.store = store
         self.host = host
         self.chat = chat
+        # Make the standing room when there is none. One made before stays without it.
+        self.operations = operations
         self.max_live = max_live
         self.memory_floor_mb = memory_floor_mb
         self.idle_limit = idle_limit
         self.death_grace = death_grace
+        self.connect_wait = connect_wait
         self.plan_dialog_wait = plan_dialog_wait
         self.mode_wait = mode_wait
         self.clock = clock
@@ -220,20 +247,51 @@ class Daemon:
         """Rebuild the room map from the volume and the host, and open every room's socket."""
         listed = await self.host.list()
         for name, record in list(self.store.rooms.items()):
-            if name not in listed:
+            host_room = listed.get(name)
+            room = Room(record)
+            if host_room is None and not room.standing:
                 log.info("room %s: no pod and no volume left, forgetting it", name)
                 self.store.forget(name)
                 continue
-            room = Room(record, state="running" if listed[name].running else "stopped")
-            room.in_turn = None if room.state == "running" else False
+            if host_room is not None and host_room.running:
+                room.state, room.in_turn = "running", None
             self.rooms[name] = room
             await self._listen(room)
         for name in listed.keys() - self.rooms.keys():
             log.warning("room %s is on the host but not in the daemon's map: left alone", name)
+        if self.operations and OPERATIONS not in self.rooms:
+            await self._make_operations()
+
+    async def _make_operations(self) -> None:
+        """Make the standing room, with its session stopped until the first message. The chat
+        room comes first and is made once, so a start that ends half way is made up by the next.
+        A failure costs this room only."""
+        now = self.clock()
+        record = RoomRecord(
+            name=OPERATIONS, repo=OPERATIONS_REPO, issue=None, harness=grammar.DEFAULT_HARNESS,
+            created=now, last_message=now,
+        )  # fmt: skip
+        room = Room(record)
+        try:
+            await self.chat.make_room(record)
+            self.store.add(record)
+            await self._listen(room)
+        except Exception as e:
+            log.exception("room %s: not made", OPERATIONS)
+            await self._notice(LOBBY, f"The `{OPERATIONS}` room wasn't made: {e}")
+            return
+        self.rooms[OPERATIONS] = room
+        what = self._what(room)
+        log.info("room %s: made for %s", OPERATIONS, what)
+        await self._notice(OPERATIONS, f"A message here starts this room's session, on {what}.")
 
     async def close(self) -> None:
         for task in list(self._tasks):
             task.cancel()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(CLOSE_WAIT):
+                for room in self.rooms.values():
+                    await self._undelivered(room, "The daemon is stopping.")
         for room in self.rooms.values():
             await self._unlisten(room)
 
@@ -256,6 +314,8 @@ class Daemon:
                 continue
             host_room = listed.get(room.name)
             if host_room is None and room.state == "stopped":
+                if room.standing:
+                    continue  # not started yet, or its volume was cleaned up: a start makes one
                 log.info("room %s: removed from the host, forgetting it", room.name)
                 await self._unlisten(room)
                 del self.rooms[room.name]
@@ -426,11 +486,14 @@ class Daemon:
             await self._command(cmd)
 
     def _live_count(self) -> int:
-        return sum(1 for r in self.rooms.values() if r.state != "stopped")
+        """The live sessions that count towards the limit: the standing room's doesn't."""
+        return sum(1 for r in self.rooms.values() if r.state != "stopped" and not r.standing)
 
-    def _cannot_start(self) -> tuple[str, str] | None:
-        """Why no session can start now: the text for the chat and the cause for the journal."""
-        if self._live_count() >= self.max_live:
+    def _cannot_start(self, room: Room | None = None) -> tuple[str, str] | None:
+        """Why no session can start now, in this room or a new one: the text for the chat and the
+        cause for the journal."""
+        limited = room is None or not room.standing
+        if limited and self._live_count() >= self.max_live:
             live = f"{self.max_live} sessions are live"
             return f"{live}: stop one first.", live
         return self._low_memory()
@@ -577,7 +640,7 @@ class Daemon:
         try:
             r = room.record
             await self.host.start(room.name, r.repo, r.harness, r.issue)
-        except HostError as e:
+        except (HostError, OSError) as e:
             room.state = "stopped"
             log.info("room %s: session start failed: %s", room.name, e)
             await self._notice(room.name, f"The session didn't start: {e}")
@@ -608,7 +671,7 @@ class Daemon:
             log.info("room %s: resume refused: the session is %s", room.name, room.state)
             await self._notice(room.name, f"The session is already {room.state}.")
             return
-        cannot = self._cannot_start()
+        cannot = self._cannot_start(room)
         if cannot is not None:
             log.info("room %s: resume refused: %s", room.name, cannot[1])
             await self._notice(room.name, cannot[0])
@@ -717,12 +780,12 @@ class Daemon:
             await self._notice(room.name, f"The session didn't stop cleanly: {e}")
         room.state = "stopped"
         log.info("room %s: session stopped (%s)", room.name, cause)
-        await self._end(room, f"Stopped the session ({why}). `resume` starts it again.")
+        await self._end(room, f"Stopped the session ({why}). {room.again}")
 
     async def _died(self, room: Room) -> None:
         room.state = "stopped"
         log.info("room %s: session died", room.name)
-        await self._end(room, "The session ended. `resume` starts it again.")
+        await self._end(room, f"The session ended. {room.again}")
 
     async def _end(self, room: Room, text: str) -> None:
         for p in list(room.pending.values()):
@@ -840,21 +903,78 @@ class Daemon:
     # --- messages and prompts ---------------------------------------------------------------
 
     async def _to_session(self, room: Room, text: str, thread: str | None) -> None:
+        if room.standing and (room.state != "running" or room.waiting):
+            # In a task of its own: the chat side hands over the room's next message, such as
+            # `!status`, only when this one is handled.
+            room.waiting.append((text, thread))
+            if room.delivery is None or room.delivery.done():
+                room.delivery = self._spawn(self._deliver(room))
+            return
         if room.state == "stopped":
-            await self._notice(room.name, "The session is stopped. `resume` starts it again.")
+            await self._notice(room.name, f"The session is stopped. {room.again}")
             return
         if room.channel is None:
             await self._notice(
                 room.name, "The session isn't connected yet; nothing was sent. Try again shortly."
             )
             return
-        frame = {"type": "message", "text": text, "chat_id": room.name}
-        if not await self._write(room.channel, frame):
+        if not await self._send_message(room, room.channel, text, thread):
             await self._notice(room.name, "The session's channel dropped; nothing was sent.")
-            return
+
+    async def _send_message(
+        self, room: Room, channel: asyncio.StreamWriter, text: str, thread: str | None
+    ) -> bool:
+        frame = {"type": "message", "text": text, "chat_id": room.name}
+        if not await self._write(channel, frame):
+            return False
         room.thread = thread
         room.record.last_message = self.clock()
         self.store.touch(room.name, room.record.last_message)
+        return True
+
+    async def _deliver(self, room: Room) -> None:
+        """Hand the standing room's session the messages that wait for it, in order, starting it
+        if it is stopped. One runs at a time, and nothing else hands them over."""
+        while room.waiting:
+            why = await self._bring_up(room)
+            channel = room.listener()
+            if why is None and channel is not None:
+                text, thread = room.waiting[0]
+                if await self._send_message(room, channel, text, thread):
+                    room.waiting.pop(0)
+                    continue
+            await self._undelivered(room, why or "The session's channel dropped.")
+
+    async def _bring_up(self, room: Room) -> str | None:
+        """Wait until the session runs and its channel is connected, starting it if it is stopped.
+        Gives why not, for the room, when it doesn't come up."""
+        while room.state in ("starting", "stopping"):
+            await asyncio.sleep(0.1)
+        if room.state == "stopped":
+            cannot = self._cannot_start(room)
+            if cannot is not None:
+                log.info("room %s: not started for a message: %s", room.name, cannot[1])
+                return cannot[0]
+            room.state = "starting"
+            log.info("room %s: starting the session for a message", room.name)
+            await self._notice(room.name, "Starting the session for your message.")
+            await self._start_session(room)  # says why when it fails
+        deadline = time.monotonic() + self.connect_wait
+        while room.state == "running" and room.channel is None and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+        if room.state != "running":
+            return "The session isn't running."
+        return None if room.channel is not None else "The session didn't connect."
+
+    async def _undelivered(self, room: Room, why: str) -> None:
+        """Give up the messages that wait, and say so in the room."""
+        n = len(room.waiting)
+        if n == 0:
+            return
+        room.waiting.clear()
+        log.info("room %s: %d waiting message(s) not delivered", room.name, n)
+        what = "Your message wasn't" if n == 1 else f"Your last {n} messages weren't"
+        await self._notice(room.name, f"{why} {what} delivered.")
 
     def _new_id(self, room: Room) -> str:
         while True:

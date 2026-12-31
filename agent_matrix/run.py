@@ -44,12 +44,14 @@ def as_token(path: str | None) -> str:
 async def serve(args: argparse.Namespace) -> None:
     token = as_token(args.as_token_file)
     store = Store.load(Path(args.state_dir))
-    config = MatrixConfig(args.homeserver, args.user_id, args.operator, token)
+    board_bot = args.board_bot or None
+    config = MatrixConfig(args.homeserver, args.user_id, args.operator, token, board_bot)
     chat = MatrixChat(config, store)
     daemon = Daemon(
         store,
         RoomSessionHost(args.room_session),
         chat,
+        operations=board_bot is not None,
         max_live=args.max_live,
         memory_floor_mb=args.memory_floor_mb,
         idle_limit=args.idle_hours * 3600,
@@ -87,6 +89,7 @@ def main() -> None:
     p.add_argument("--homeserver", required=True)
     p.add_argument("--user-id", required=True, help="the bot")
     p.add_argument("--operator", required=True, help="the one account the daemon listens to")
+    p.add_argument("--board-bot", help="the board's bot; without it no Operations room is made")
     p.add_argument("--as-token-file", help=f"the application service's as_token ({ENV_AS_TOKEN})")
     p.add_argument("--room-session", default="room-session", help="the session host's command")
     p.add_argument("--max-live", type=int, default=MAX_LIVE)

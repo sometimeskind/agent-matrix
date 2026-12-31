@@ -39,7 +39,7 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 - `!mode` says the session's permission mode, read from the screen's last line. With a mode it presses shift+tab until the screen shows that one (homelab#4615). It sends no key while something is open in the room or the screen shows no mode, since shift+tab can answer a dialog. Plan mode is shown but can't be asked for: shift+tab doesn't reach it in a session started in auto.
 - `!interrupt` ends the running turn with the host's stop key (`room-session key <room> Escape`) and keeps the session (homelab#4608). No `Stop` hook comes for an interrupted turn, so the daemon ends the typing indicator itself. An approval open at that moment is denied, and a question or a plan is withdrawn. With no turn running it sends no key; when the daemon can't know (after its own restart, or an earlier interrupt) it does.
 - **Threads** (homelab#4062): the session's replies, and a turn's unreplied last message, go in the thread of the operator's latest message to the session, until the operator sends it one in the main timeline. Approvals, questions, plans and notices stay in the main timeline. A command, `yes <id>` / `no <id>`, a question's numbers and a reaction work from anywhere and don't move the replies. The session is told nothing of threads, and the protocol is unchanged. The thread is kept in memory only: after a daemon restart, replies go to the main timeline until the next message.
-- At most four live sessions; no `new` or `resume` under 1536 MB available; a session with no message for 24 hours is stopped (an event of [a watched pull request](#watched-pull-requests) counts as one). A second `new` for one repo and issue is refused with the existing room's name.
+- At most four live sessions, not counting [the Operations room](#the-operations-room)'s; no `new` or `resume` under 1536 MB available; a session with no message for 24 hours is stopped (an event of [a watched pull request](#watched-pull-requests) counts as one). A second `new` for one repo and issue is refused with the existing room's name.
 - A `new` first asks the host whether a room could clone the repo (`room-session check-repo`, homelab#4048). "Not found" and "could not check" each get their own notice in the lobby, and neither makes a room, a record or a volume.
 - A room made for an issue opens with what the issue is about and its open board items, in the notice that the session is ready. The host reads them (`room-session brief`), inside the room; the daemon only passes the text on. It asks for a room without an issue too, where the host may have something else to say (homelab's lists the urgent board items) or nothing. If that fails, the notice says so and the session is still ready. `resume` doesn't repeat it.
 - A session that dies is noticed (its channel goes, and the host says it isn't alive, after 15 s), and `resume` starts it again.
@@ -60,6 +60,15 @@ A lobby message the grammar refuses goes to the lobby's agent (homelab#4487; the
 - **One question at a time.** Another one gets a notice to send it again. Commands and reactions are handled meanwhile. Asking doesn't count towards the four live sessions.
 - **A proposed command** is checked with the lobby's grammar. One the grammar refuses gets a notice. One it accepts is posted as a card that names it: the operator's 👍 runs it once, as if typed, 👎 drops it, and nothing else runs it. Cards are kept in memory only, so after a daemon restart a 👍 on an old card does nothing.
 - **The journal** says that a question was answered or why not, and what became of a card. It never holds the question, the answer or what `ask-lobby` printed.
+
+### The Operations room
+
+One room can be standing: Operations, on `sometimeskind/homelab` with no issue (homelab#4821). It is made with `--board-bot`, the user ID of the factory board's bot; without that setting no such room is made and nothing else changes. Taking the setting away later leaves a room that was made.
+
+- **Made once,** at the first start with the setting, in the Space, under the alias `#operations:<server>`, inviting the operator and the board's bot. It outlives a restart, and unlike another room it isn't forgotten when the host has no pod or volume for it. In the lobby's commands its name is `operations`. If it can't be made, the lobby says so, the other rooms are served, and the next start tries again.
+- **The board's bot** can post in it and read it, and has no power there. The daemon doesn't read its posts yet: only the operator counts here too.
+- **Its limits:** the session doesn't count towards the four live ones, so it starts beside them and takes no place from them. The memory floor and the 24-hour idle stop hold.
+- **A message to its stopped session starts it,** and is delivered once the session runs and its channel is connected. Until the first message the session is stopped. Messages sent meanwhile wait with it and keep their order. If the session can't start, or its channel isn't connected 60 s after the start, the room says why and that the message wasn't delivered. The waiting messages are kept in memory only: a daemon that is stopped says in the room that they weren't delivered, and one that is killed says nothing. In every other room a message to a stopped session still gets a notice to send `resume`.
 
 ### Watched pull requests
 
@@ -87,7 +96,7 @@ Other fields are dropped, and a value other than these counts as a failed read. 
 
 `@pilot` is an application service with no URL. Every request carries the registration's `as_token` and `?user_id=<the bot>`, and the bot polls `/sync` (homelab `docs/matrix/README.md`, The bots).
 
-- **Rooms:** a Space, "Working rooms", made at the first start with the lobby in it, and a room per session in the Space. Each room invites the operator only, gives the operator power level 100 (the bot, as creator, outranks it), and is not encrypted. Their IDs are kept in `state.json`.
+- **Rooms:** a Space, "Working rooms", made at the first start with the lobby in it, and a room per session in the Space. Each room invites the operator only ([the Operations room](#the-operations-room) the board's bot too), gives the operator power level 100 (the bot, as creator, outranks it), and is not encrypted. Their IDs are kept in `state.json`.
 - **Only the operator counts.** Other senders' messages and reactions are dropped. 👍 allows and 👎 denies, with any skin tone.
 - **Not passed on:**
   - an edit (send the message again);
@@ -107,7 +116,7 @@ agent-matrix-daemon --state-dir /var/lib/agent-matrix --homeserver https://matri
   --user-id @pilot:matrix.example --operator @me:matrix.example --as-token-file /run/secrets/as-token
 ```
 
-The token comes from `--as-token-file` or `AGENT_MATRIX_AS_TOKEN`, which it removes from its environment once read. It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
+`--board-bot @factory:matrix.example`, which is optional, makes [the Operations room](#the-operations-room). The token comes from `--as-token-file` or `AGENT_MATRIX_AS_TOKEN`, which it removes from its environment once read. It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
 
 ## The reader
 
