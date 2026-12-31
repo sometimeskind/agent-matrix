@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 START_TIMEOUT = 300.0
 CALL_TIMEOUT = 30.0
@@ -21,6 +22,8 @@ BRIEF_TIMEOUT = 45.0
 CHECK_TIMEOUT = 60.0
 # A question to the lobby's agent, which waits for a model.
 ASK_TIMEOUT = 180.0
+# A pull request's state, read from GitHub inside the room.
+PR_TIMEOUT = 60.0
 # room-session's exit code for a repo GitHub says isn't there; 1 is a check that failed.
 NOT_FOUND_EXIT = 4
 
@@ -49,6 +52,17 @@ class LobbyAnswer:
     command: str | None = None
 
 
+@dataclass(frozen=True)
+class PullState:
+    """What the daemon knows of a pull request: these fields, and no text someone wrote."""
+
+    state: Literal["open", "merged", "closed"]
+    # The head commit's full SHA.
+    head: str
+    # Of all checks on the head commit: pending until every one has finished.
+    checks: Literal["pending", "passed", "failed"]
+
+
 class SessionHost(Protocol):
     async def check_repo(self, repo: str) -> None:
         """Return if a room could clone the repo. RepoNotFound if it is definitely not there,
@@ -59,6 +73,10 @@ class SessionHost(Protocol):
 
     async def brief(self, room: str) -> str:
         """The running room's introduction as Markdown; empty when there is nothing to say."""
+        ...
+
+    async def pr_state(self, room: str, repo: str, number: int) -> PullState:
+        """A pull request's state, read inside the running room with the room's GitHub login."""
         ...
 
     async def stop(self, room: str) -> None: ...
@@ -104,6 +122,21 @@ def _lobby_answer(out: str) -> LobbyAnswer:
     if not text and command is None:
         raise HostError("room-session ask-lobby: the answer is empty")
     return LobbyAnswer(text, command)
+
+
+def _pull_state(out: str) -> PullState:
+    """Read what `pr-state` printed: the three fields, checked. Any other field is dropped."""
+    bad = HostError("room-session pr-state: the output isn't a pull request's state")
+    try:
+        fields = cast(dict[str, Any], json.loads(out))
+        state, head, checks = fields["state"], fields["head"], fields["checks"]
+    except (ValueError, RecursionError, TypeError, KeyError):
+        raise bad from None
+    if state not in ("open", "merged", "closed") or checks not in ("pending", "passed", "failed"):
+        raise bad
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise bad
+    return PullState(state, head, checks)
 
 
 @dataclass
@@ -152,6 +185,10 @@ class RoomSessionHost:
 
     async def brief(self, room: str) -> str:
         return (await self._call("brief", room, timeout=BRIEF_TIMEOUT)).strip()
+
+    async def pr_state(self, room: str, repo: str, number: int) -> PullState:
+        out = await self._call("pr-state", room, repo, str(number), timeout=PR_TIMEOUT)
+        return _pull_state(out)
 
     async def stop(self, room: str) -> None:
         await self._call("stop", room, timeout=60)

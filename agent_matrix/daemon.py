@@ -26,6 +26,10 @@ What the core decides:
   timeline. The session is told nothing of threads.
 - A session that dies is noticed (its channel goes and the host says it isn't alive), and
   `resume` starts it again. One with no message for the idle limit is stopped.
+- A session can ask for a pull request to be watched. While it runs, the host reads each one's
+  state every 5 minutes, and the session and the room are told once when the checks on a head
+  commit have finished, and when it is merged or closed. The line is the daemon's own and holds
+  no text from the pull request.
 - A restart of the daemon stops no session: the room map comes back from the volume and the
   host's list, each channel reconnects and replays its open approvals.
 
@@ -51,7 +55,7 @@ from typing import Any, Literal, Protocol
 from agent_matrix import grammar
 from agent_matrix.host import HostError, RepoNotFound, SessionHost
 from agent_matrix.protocol import MAX_FRAME, VERSION, Frame, ProtocolError, decode, encode
-from agent_matrix.store import RoomRecord, Store, StoreError
+from agent_matrix.store import RoomRecord, Store, StoreError, Watch
 
 log = logging.getLogger("agent_matrix.daemon")
 
@@ -63,6 +67,8 @@ IDLE_LIMIT = 24 * 3600.0
 DEATH_GRACE = 15.0  # the channel reconnects in about 6 s after a daemon restart
 PLAN_DIALOG_WAIT = 20.0
 KEEP_SETTLED = 100
+MAX_WATCHES = 5  # pull requests, in one room
+WATCH_INTERVAL = 300.0
 
 # The plan dialog, as Claude Code 2.1.351 draws it. The option the daemon takes leaves each
 # edit to be approved in the room.
@@ -146,10 +152,18 @@ class Room:
     # for the main timeline. Kept in memory only: after a restart, replies go to the main
     # timeline until the next message.
     thread: str | None = None
+    # The session has started and its watches weren't checked since.
+    watches_due: bool = False
+    # Held while the room's watches are checked, so two checks never tell one event twice.
+    checking: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @property
     def name(self) -> str:
         return self.record.name
+
+    def listener(self) -> asyncio.StreamWriter | None:
+        """The channel of a session that runs; None when nothing would hear the daemon."""
+        return self.channel if self.state == "running" else None
 
     def settle(self, pending_id: str, how: str) -> None:
         p = self.pending.pop(pending_id, None)
@@ -257,6 +271,15 @@ class Daemon:
         while True:
             await asyncio.sleep(interval)
             await self.reconcile()
+
+    async def watch(self, interval: float = WATCH_INTERVAL) -> None:
+        while True:
+            await asyncio.sleep(interval)
+            await self.check_watches()
+
+    async def check_watches(self) -> None:
+        """Read the pull requests that the running sessions watch. Run every 5 minutes."""
+        await asyncio.gather(*(self._check_watches(r) for r in self.rooms.values()))
 
     # --- the chat side's entry points ---------------------------------------------------------
 
@@ -543,6 +566,8 @@ class Daemon:
         if room.pending:
             text += " Open: " + ", ".join(f"{p.kind} `{p.id}`" for p in room.pending.values())
             text += "."
+        if watches := self.store.watches.get(room.name):
+            text += f" Watching: {self._refs(watches)}."
         return text
 
     # --- sessions ---------------------------------------------------------------------------
@@ -565,6 +590,8 @@ class Daemon:
         if introduce and (brief := await self._brief(room)):
             text += "\n\n" + brief
         await self._notice(room.name, text)
+        room.watches_due = True
+        self._check_due(room)
 
     async def _brief(self, room: Room) -> str:
         """What the host has to say about a new room, or nothing; the room works without it."""
@@ -723,6 +750,92 @@ class Daemon:
         except HostError as e:
             log.warning("room %s: alive: %s", room.name, e)
             return default
+
+    # --- watched pull requests --------------------------------------------------------------
+
+    @staticmethod
+    def _refs(watches: list[Watch]) -> str:
+        return ", ".join(f"{w.repo}#{w.number}" for w in watches)
+
+    def _add_watch(self, room: Room, repo: Any, number: Any) -> tuple[bool, str]:
+        """Keep a watch the session asked for: whether it is kept, and the answer in words."""
+        if not isinstance(repo, str) or type(number) is not int or not 0 < number < 10**7:
+            return False, "Not watched: watch_pr takes a repo and a pull request's number."
+        try:
+            repo = grammar.full_repo(repo)
+        except grammar.GrammarError as e:
+            return False, f"Not watched: {e}"
+        watches = self.store.watches.setdefault(room.name, [])
+        ref = f"{repo}#{number}"
+        if any(w.repo.lower() == repo.lower() and w.number == number for w in watches):
+            return True, f"{ref} is watched already."
+        if len(watches) >= MAX_WATCHES:
+            return False, (
+                f"Not watched: this room watches {MAX_WATCHES} pull requests already, the most "
+                f"it can: {self._refs(watches)}. A watch ends when its pull request is merged or "
+                "closed."
+            )
+        watches.append(Watch(repo, number))
+        self.store.save()
+        log.info("room %s: watching %s", room.name, ref)
+        return True, (
+            f"Watching {ref}. A message comes here when all checks on its head commit have "
+            "finished, and when it is merged or closed."
+        )
+
+    def _check_due(self, room: Room) -> None:
+        """Check a started session's watches at once, as soon as it runs and its channel is
+        connected, whichever comes last."""
+        if room.watches_due and room.listener() is not None:
+            room.watches_due = False
+            self._spawn(self._check_watches(room))
+
+    async def _check_watches(self, room: Room) -> None:
+        async with room.checking:
+            watches = self.store.watches.get(room.name, [])
+            for watch in list(watches):
+                if room.listener() is None:
+                    return
+                await self._check_watch(room, watches, watch)
+
+    async def _check_watch(self, room: Room, watches: list[Watch], watch: Watch) -> None:
+        ref = f"{watch.repo}#{watch.number}"
+        try:
+            pr = await self.host.pr_state(room.name, watch.repo, watch.number)
+        except (HostError, OSError) as e:
+            # A session that ended meanwhile takes the call with it.
+            if room.listener() is not None and not watch.unreadable:
+                watch.unreadable = True
+                self.store.save()
+                log.info("room %s: %s can't be read: %s", room.name, ref, e)
+                await self._notice(
+                    room.name, f"{ref} can't be read. It stays watched, and is tried again."
+                )
+            return
+        if watch.unreadable:
+            watch.unreadable = False
+            self.store.save()
+        events: list[str] = []
+        if pr.checks != "pending" and pr.head != watch.told:
+            events.append(f"checks finished: {pr.checks}")
+        if pr.state != "open":
+            events.append(pr.state)
+        channel = room.listener()
+        if not events or channel is None:
+            return
+        # Made of the host's fixed fields only: anyone can write a title or a check's name.
+        line = f"{ref} at {pr.head[:7]}: {', '.join(events)}."
+        frame = {"type": "notice", "text": line, "chat_id": room.name}
+        if not await self._write(channel, frame):
+            return  # the next check finds it again
+        if pr.state == "open":
+            watch.told = pr.head
+        else:
+            watches.remove(watch)
+        room.record.last_message = self.clock()
+        self.store.touch(room.name, room.record.last_message)
+        log.info("room %s: told of %s", room.name, line)
+        await self._notice(room.name, line)
 
     # --- messages and prompts ---------------------------------------------------------------
 
@@ -963,6 +1076,7 @@ class Daemon:
         old, room.channel = room.channel, writer
         if old is not None:
             old.close()
+        self._check_due(room)
         try:
             while line := await reader.readline():
                 await self._from_channel(room, decode(line))
@@ -983,6 +1097,11 @@ class Daemon:
                     await self._say(room.name, text, thread=room.thread)
             case "permission_request":
                 await self._permission_request(room, frame)
+            case "watch_pr":
+                ok, text = self._add_watch(room, frame.get("repo"), frame.get("number"))
+                if room.channel is not None:
+                    answer = {"type": "watch_answer", "id": frame.get("id"), "ok": ok, "text": text}
+                    await self._write(room.channel, answer)
             case other:
                 log.info("room %s: channel frame %s ignored", room.name, other)
 

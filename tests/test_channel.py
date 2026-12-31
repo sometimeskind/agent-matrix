@@ -50,7 +50,7 @@ async def test_a_message_in_and_a_reply_out(start_channel: Any, stub: Stub) -> N
     }
 
     tools = (await client.request("tools/list"))["result"]["tools"]
-    assert [t["name"] for t in tools] == ["reply"]
+    assert [t["name"] for t in tools] == ["reply", "watch_pr"]
     call = await client.request(
         "tools/call", {"name": "reply", "arguments": {"chat_id": "c1", "text": "hi back"}}
     )
@@ -115,6 +115,43 @@ async def test_reply_without_a_daemon_says_it_was_not_sent(start_channel: Any) -
     assert "not sent" in call["result"]["content"][0]["text"]
 
 
+WATCH_CALL = {"name": "watch_pr", "arguments": {"repo": "o/r", "number": 7}}
+
+
+@pytest.mark.parametrize("ok", [True, False])
+async def test_watch_pr_gives_the_daemons_answer(start_channel: Any, stub: Stub, ok: bool) -> None:
+    client = await start_channel()
+    await client.initialize()
+    await connected(stub)
+    stub.watch_answer = {"ok": ok, "text": "what the daemon says"}
+    result = (await client.request("tools/call", WATCH_CALL))["result"]
+    assert result["isError"] is not ok
+    assert result["content"][0]["text"] == "what the daemon says"
+    asked = await stub.wait_for(lambda e: e["type"] == "watch_pr")
+    assert (asked["repo"], asked["number"]) == ("o/r", 7)
+
+
+async def test_watch_pr_without_a_daemon_says_so(start_channel: Any) -> None:
+    client = await start_channel()
+    await client.initialize()
+    result = (await client.request("tools/call", WATCH_CALL))["result"]
+    assert result["isError"] is True
+    assert "not watched" in result["content"][0]["text"]
+
+
+async def test_the_daemons_notice_is_not_the_operators(start_channel: Any, stub: Stub) -> None:
+    client = await start_channel()
+    instructions = (await client.initialize())["result"]["instructions"]
+    assert 'user="daemon" is not from the operator' in instructions
+    await connected(stub)
+    assert await stub.send_notice(ROOM, "o/r#7 is merged", chat_id="c1")
+    n = await client.notification("notifications/claude/channel")
+    assert n["params"] == {
+        "content": "o/r#7 is merged",
+        "meta": {"chat_id": "c1", "user": "daemon"},
+    }
+
+
 async def test_a_daemon_restart_reconnects_and_replays_an_open_request(
     start_channel: Any, stub: Stub, env: dict[str, str], token_file: Path
 ) -> None:
@@ -164,10 +201,11 @@ async def test_another_rooms_token_is_refused(
     assert refused["room"] == "room-2"
 
 
-async def test_its_own_reply_is_allowed_without_asking_the_room(
-    start_channel: Any, stub: Stub
+@pytest.mark.parametrize("tool", ["reply", "watch_pr"])
+async def test_its_own_tools_are_allowed_without_asking_the_room(
+    start_channel: Any, stub: Stub, tool: str
 ) -> None:
-    """Plan mode asks for reply even under --allowedTools; reply only writes to this room."""
+    """Plan mode asks for them even under --allowedTools; they only write to this room."""
     client = await start_channel()
     await client.initialize()
     await connected(stub)
@@ -175,7 +213,7 @@ async def test_its_own_reply_is_allowed_without_asking_the_room(
         "notifications/claude/channel/permission_request",
         {
             "request_id": "rrrrr",
-            "tool_name": "mcp__agent-matrix__reply",
+            "tool_name": f"mcp__agent-matrix__{tool}",
             "description": "",
             "input_preview": "",
         },

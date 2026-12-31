@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import stat
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pytest
 
 from agent_matrix import grammar as g
 from agent_matrix.host import meminfo_available_mb
-from agent_matrix.store import RoomRecord, Store, StoreError
+from agent_matrix.store import RoomRecord, Store, StoreError, Watch
 
 
 @pytest.mark.parametrize(
@@ -90,6 +91,23 @@ def test_store_round_trip_and_token(short_dir: Path) -> None:
     assert again.meta == {"lobby": "!lobby:example"}
     assert not path.exists()
     assert Store.load(short_dir).rooms == {}
+
+
+def test_store_keeps_a_rooms_watches_until_it_is_forgotten(short_dir: Path) -> None:
+    store = Store.load(short_dir)
+    store.add(RoomRecord("homelab-1", "sometimeskind/homelab", 1, "claude"))
+    # A file from before the watches has no such key.
+    data = json.loads(store.state_file.read_text())
+    del data["watches"]
+    store.state_file.write_text(json.dumps(data))
+    store = Store.load(short_dir)
+    assert store.watches == {}
+    store.watches["homelab-1"] = [Watch("o/r", 7, told="abc", unreadable=True), Watch("o/r", 8)]
+    store.save()
+    again = Store.load(short_dir)
+    assert again.watches == store.watches
+    again.forget("homelab-1")
+    assert Store.load(short_dir).watches == {}
 
 
 def test_store_keeps_a_token_made_before_a_crash(short_dir: Path) -> None:
