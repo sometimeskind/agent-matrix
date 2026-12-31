@@ -1419,7 +1419,7 @@ async def test_status_lists_the_watches(rig: Rig) -> None:
 
 async def test_the_watches_are_read_every_five_minutes(rig: Rig) -> None:
     assert WATCH_INTERVAL == 300
-    await watching(rig)
+    channel = await watching(rig)  # a peer nothing refers to is collected, which closes it
     loop = asyncio.ensure_future(rig.daemon.watch(0.01))
     try:
         async with asyncio.timeout(5):
@@ -1427,6 +1427,7 @@ async def test_the_watches_are_read_every_five_minutes(rig: Rig) -> None:
                 await asyncio.sleep(0.01)
     finally:
         loop.cancel()
+        channel.close()
 
 
 PULL = {"state": "open", "head": HEAD, "checks": "pending"}
