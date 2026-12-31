@@ -48,6 +48,8 @@ class Stub:
     rooms: dict[str, str] = field(default_factory=dict[str, str])
     events: list[Frame] = field(default_factory=list[Frame])
     log: Callable[[Frame], None] | None = None
+    # What every watch_pr is answered with. The stub reads no pull request.
+    watch_answer: Frame = field(default_factory=lambda: {"ok": True, "text": "Watching it."})
 
     def __post_init__(self) -> None:
         self._channels: dict[str, asyncio.StreamWriter] = {}
@@ -138,7 +140,11 @@ class Stub:
         self._channels[room] = writer
         try:
             while line := await reader.readline():
-                await self._record(room, decode(line))
+                frame = decode(line)
+                await self._record(room, frame)
+                if frame["type"] == "watch_pr":
+                    answer = {"type": "watch_answer", "id": frame.get("id"), **self.watch_answer}
+                    await self._to_channel(room, answer)
         finally:
             if self._channels.get(room) is writer:
                 del self._channels[room]
@@ -167,6 +173,9 @@ class Stub:
 
     async def send_message(self, room: str, text: str, chat_id: str = "room") -> bool:
         return await self._to_channel(room, {"type": "message", "text": text, "chat_id": chat_id})
+
+    async def send_notice(self, room: str, text: str, chat_id: str = "room") -> bool:
+        return await self._to_channel(room, {"type": "notice", "text": text, "chat_id": chat_id})
 
     async def permission(self, room: str, request_id: str, behavior: str) -> bool:
         frame = {"type": "permission", "request_id": request_id, "behavior": behavior}
@@ -205,6 +214,8 @@ class Stub:
         match cmd.get("cmd"):
             case "send":
                 return await self.send_message(cmd["room"], cmd["text"])
+            case "notice":
+                return await self.send_notice(cmd["room"], cmd["text"])
             case "allow" | "deny":
                 return await self.permission(cmd["room"], cmd["request_id"], cmd["cmd"])
             case "answer":
@@ -263,7 +274,7 @@ def _ctl(args: argparse.Namespace) -> int:
 
     cmd: dict[str, Any] = {"cmd": args.cmd, "room": args.room}
     match args.cmd:
-        case "send":
+        case "send" | "notice":
             cmd["text"] = " ".join(args.rest)
         case "allow" | "deny":
             cmd["request_id"] = args.rest[0]
@@ -296,7 +307,8 @@ def main() -> None:
     serve.add_argument("--log", help="append events here as JSON lines (default: stdout)")
     ctl = sub.add_parser("ctl", help="drive a running stub")
     ctl.add_argument("--control", required=True)
-    ctl.add_argument("cmd", choices=["send", "allow", "deny", "answer", "verdict", "events"])
+    commands = ["send", "notice", "allow", "deny", "answer", "verdict", "events"]
+    ctl.add_argument("cmd", choices=commands)
     ctl.add_argument("room")
     ctl.add_argument("rest", nargs="*")
     args = parser.parse_args()

@@ -2,7 +2,7 @@
 
 The homelab's working rooms ([homelab#3249](https://github.com/sometimeskind/homelab/issues/3249)): the pieces that run inside a room's Claude Code session and talk to the lobby daemon over a unix socket.
 
-- **`agent-matrix-channel`**: an MCP server Claude Code loads as a development channel. It carries the room's messages into the session, the session's `reply` calls out, and every permission prompt out to the daemon by its five-letter `request_id`, with the daemon's `allow` or `deny` back.
+- **`agent-matrix-channel`**: an MCP server Claude Code loads as a development channel. It carries the room's messages into the session, the session's `reply` and `watch_pr` calls out, and every permission prompt out to the daemon by its five-letter `request_id`, with the daemon's `allow` or `deny` back.
 - **`agent-matrix-hook`**: Claude Code's hooks. `SessionStart`, `UserPromptSubmit` and `Stop` report to the daemon. `PreToolUse` on `AskUserQuestion` waits for the room's answers, and on `ExitPlanMode` for its verdict.
 - **`agent-matrix-stub`**: the daemon's side of the protocol with no Matrix behind it, for the tests and for live checks.
 - **`agent-matrix-config`**: writes a session's `mcp.json` and `settings.json` and prints its command line.
@@ -19,7 +19,7 @@ The core takes the operator's lobby messages, room messages and reactions from t
 **Its volume** holds a directory per room and the room map:
 
 ```
-<root>/state.json              the rooms it made, and the chat side's keys
+<root>/state.json              the rooms it made, their watches, and the chat side's keys
 <root>/rooms/<room>/token      made once, with the room
 <root>/rooms/<room>/daemon.sock
 ```
@@ -39,7 +39,7 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 - `!mode` says the session's permission mode, read from the screen's last line. With a mode it presses shift+tab until the screen shows that one (homelab#4615). It sends no key while something is open in the room or the screen shows no mode, since shift+tab can answer a dialog. Plan mode is shown but can't be asked for: shift+tab doesn't reach it in a session started in auto.
 - `!interrupt` ends the running turn with the host's stop key (`room-session key <room> Escape`) and keeps the session (homelab#4608). No `Stop` hook comes for an interrupted turn, so the daemon ends the typing indicator itself. An approval open at that moment is denied, and a question or a plan is withdrawn. With no turn running it sends no key; when the daemon can't know (after its own restart, or an earlier interrupt) it does.
 - **Threads** (homelab#4062): the session's replies, and a turn's unreplied last message, go in the thread of the operator's latest message to the session, until the operator sends it one in the main timeline. Approvals, questions, plans and notices stay in the main timeline. A command, `yes <id>` / `no <id>`, a question's numbers and a reaction work from anywhere and don't move the replies. The session is told nothing of threads, and the protocol is unchanged. The thread is kept in memory only: after a daemon restart, replies go to the main timeline until the next message.
-- At most four live sessions; no `new` or `resume` under 1536 MB available; a session with no message for 24 hours is stopped. A second `new` for one repo and issue is refused with the existing room's name.
+- At most four live sessions; no `new` or `resume` under 1536 MB available; a session with no message for 24 hours is stopped (an event of [a watched pull request](#watched-pull-requests) counts as one). A second `new` for one repo and issue is refused with the existing room's name.
 - A `new` first asks the host whether a room could clone the repo (`room-session check-repo`, homelab#4048). "Not found" and "could not check" each get their own notice in the lobby, and neither makes a room, a record or a volume.
 - A room made for an issue opens with what the issue is about and its open board items, in the notice that the session is ready. The host reads them (`room-session brief`), inside the room; the daemon only passes the text on. It asks for a room without an issue too, where the host may have something else to say (homelab's lists the urgent board items) or nothing. If that fails, the notice says so and the session is still ready. `resume` doesn't repeat it.
 - A session that dies is noticed (its channel goes, and the host says it isn't alive, after 15 s), and `resume` starts it again.
@@ -60,6 +60,28 @@ A lobby message the grammar refuses goes to the lobby's agent (homelab#4487; the
 - **One question at a time.** Another one gets a notice to send it again. Commands and reactions are handled meanwhile. Asking doesn't count towards the four live sessions.
 - **A proposed command** is checked with the lobby's grammar. One the grammar refuses gets a notice. One it accepts is posted as a card that names it: the operator's 👍 runs it once, as if typed, 👎 drops it, and nothing else runs it. Cards are kept in memory only, so after a daemon restart a 👍 on an old card does nothing.
 - **The journal** says that a question was answered or why not, and what became of a card. It never holds the question, the answer or what `ask-lobby` printed.
+
+### Watched pull requests
+
+A session asks with the channel's `watch_pr` tool (`repo`, `number`) to be told when a pull request's CI finishes, or when it is merged or closed (homelab#4797). It needs no approval, as `reply` doesn't.
+
+- **The watch** is kept with the room in `state.json`, so it outlives a daemon restart and a stop. Asking twice for one pull request keeps one watch, and a room has at most 5; the tool's answer says when a watch is refused. `!status` lists them.
+- **What is told, once each:** all checks on the head commit finished (passed or failed), merged, closed. A new head commit is watched afresh; a re-run on a commit already told of isn't told again. Merged or closed ends the watch.
+- **How it is told:** one line with the repo, the number, the short SHA and the outcome, such as `sometimeskind/homelab#12 at a1b2c3d: checks finished: passed.` The session gets it from `user="daemon"`, never as the operator's, and the room gets the same line as a notice. It never holds text that someone else can write.
+- **When:** every 5 minutes, while the session runs and its channel is connected. A stopped room is neither read nor started; `resume` checks its watches at once. An event the session couldn't be sent is found again by the next check.
+- **One that can't be read** is reported in the room once, and tried again every 5 minutes. After a read that works, a new failure is reported again. The cause is in the journal.
+
+The daemon holds no GitHub token. It asks the host, which reads the pull request inside the running room with the room's own login: `room-session pr-state <room> <owner/name> <number>`.
+
+| | |
+|---|---|
+| Output, on stdout with exit 0 | one JSON object: `{"state": "open", "head": "<the head commit's full SHA>", "checks": "pending"}` |
+| `state` | `open` (a draft too), `merged` or `closed` (without a merge) |
+| `checks` | of all check runs and commit statuses on the head commit: `pending` while one hasn't finished or there is none yet; then `failed` if one didn't pass, else `passed`. Skipped and neutral ones count as passed |
+| Any other exit | it couldn't be read; stderr says why in a line, which goes to the journal, so it holds no text from the pull request |
+| Time limit | 60 s, after which the daemon kills the call |
+
+Other fields are dropped, and a value other than these counts as a failed read. So does a `room-session` without `pr-state`.
 
 ### Matrix
 
@@ -128,7 +150,7 @@ It prints the command, which runs the session with:
 
 - `--dangerously-load-development-channels server:agent-matrix --mcp-config DIR/mcp.json --strict-mcp-config`: the channel is the only MCP server;
 - `--settings DIR/settings.json --setting-sources project,local`: the hooks, without the user's own (moshi-hook);
-- `--allowedTools mcp__agent-matrix__reply`;
+- `--allowedTools mcp__agent-matrix__reply,mcp__agent-matrix__watch_pr`: the channel's own tools. Plan mode asks for them all the same, and the channel allows them itself;
 - `AGENT_MATRIX_ROOM`, `AGENT_MATRIX_SOCKET` and `AGENT_MATRIX_TOKEN_FILE` in its environment.
 
 Every start shows two dialogs, which the host answers by reading the screen: the folder-trust dialog in a new directory, then the development-channels warning.
@@ -143,7 +165,9 @@ Each frame is one JSON object on its own line, over the daemon's unix socket. A 
 |------|-------|-------|
 | daemon → channel | `message` (`text`, `chat_id`) | the operator's message, into the session |
 | daemon → channel | `permission` (`request_id`, `behavior`) | settle a permission prompt |
+| daemon → channel | `notice` (`text`, `chat_id`) | the daemon's own message, into the session with `user="daemon"`: an event of a watched pull request |
 | channel → daemon | `reply` (`text`, `chat_id`) | the session's answer |
+| channel → daemon | `watch_pr` (`id`, `repo`, `number`) → `watch_answer` (`id`, `ok`, `text`) | watch a pull request; `ok` is false when it isn't watched, and `text` is what the tool gives the session |
 | channel → daemon | `permission_request` (`request_id`, `tool_name`, `description`, `input_preview`, `replay`) | a prompt is waiting; `replay` when sent again after a reconnect |
 | hook → daemon | `event` (`event`, `session_id`, `source` or `last_assistant_message`) | a turn starts or ends, or the session starts |
 | hook → daemon | `question` (`questions`) → `answer` (`answers`) | AskUserQuestion |
@@ -151,7 +175,7 @@ Each frame is one JSON object on its own line, over the daemon's unix socket. A 
 
 **Session identity.** The daemon makes a random token for each room and gives the room's pod the token as a file. The token proves which room a process serves; the socket and the peer's uid can't, since every rootless container runs as the same user. The daemon keeps the tokens on its own volume. After a daemon restart, the channel reconnects on its own and the next hook call gets through. A permission request still open is sent again with `replay: true`.
 
-**Failing safe.** If the daemon is unreachable or refuses the hello, or an answer times out or is malformed, nothing decides: the prompt stays in the terminal. The hook prints nothing and exits 0. The channel's `reply` reports that the message wasn't sent.
+**Failing safe.** If the daemon is unreachable or refuses the hello, or an answer times out or is malformed, nothing decides: the prompt stays in the terminal. The hook prints nothing and exits 0. The channel's `reply` reports that the message wasn't sent, and `watch_pr` that nothing is watched, or after 10 s without an answer that the watch may not be kept.
 
 **What a hook can't do.** A plan approval can't be allowed from a hook (Claude Code 2.1.351): an `allow` from `PreToolUse` or `PermissionRequest` on `ExitPlanMode` leaves the dialog up. A `deny` with a message works and sends the message to the model. To approve, the daemon presses the dialog's keys through the host.
 

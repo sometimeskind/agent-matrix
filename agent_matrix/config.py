@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from agent_matrix.channel import NAME, REPLY_TOOL_ID
+from agent_matrix.channel import NAME, TOOL_IDS
 from agent_matrix.hook import DEFAULT_WAIT, ENV_WAIT
 from agent_matrix.protocol import ENV_ROOM, ENV_SOCKET, ENV_TOKEN_FILE
 
@@ -78,7 +78,7 @@ def command_line(out: Path, extra: list[str] | None = None) -> list[str]:
         "--setting-sources",
         "project,local",
         "--allowedTools",
-        REPLY_TOOL_ID,
+        ",".join(TOOL_IDS),
         *(extra or []),
     ]
 

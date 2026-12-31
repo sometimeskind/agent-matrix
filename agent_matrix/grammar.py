@@ -100,14 +100,19 @@ def parse_lobby(text: str) -> LobbyCommand:
     raise GrammarError(LOBBY_HELP)
 
 
+def full_repo(text: str) -> str:
+    """`owner/name` from a repo given as `name` or `owner/name`."""
+    m = _REPO_RE.match(text)
+    if not m:
+        raise GrammarError(f"`{text}` is not a repo: `name` or `owner/name`.")
+    return f"{m.group(1) or OWNER}/{m.group(2)}"
+
+
 def _parse_new(args: list[str]) -> New:
     # A repo named like an issue number or a harness needs its owner.
     if not args or _ISSUE_RE.match(args[0]) or args[0].lower() in HARNESSES:
         args = [DEFAULT_REPO, *args]
-    m = _REPO_RE.match(args[0])
-    if not m:
-        raise GrammarError(f"`{args[0]}` is not a repo: `name` or `owner/name`.")
-    owner, name = m.group(1) or OWNER, m.group(2)
+    repo = full_repo(args[0])
     issue: int | None = None
     harness: str | None = None
     for word in args[1:]:
@@ -118,7 +123,7 @@ def _parse_new(args: list[str]) -> New:
             harness = word.lower()
         else:
             raise GrammarError(f"`{word}` is neither an issue number nor a harness.")
-    return New(repo=f"{owner}/{name}", issue=issue, harness=harness or DEFAULT_HARNESS)
+    return New(repo=repo, issue=issue, harness=harness or DEFAULT_HARNESS)
 
 
 def room_base(repo: str) -> str:

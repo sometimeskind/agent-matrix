@@ -1,6 +1,6 @@
 """The daemon's volume: a directory per room, and the room map.
 
-    <root>/state.json           the rooms the daemon made, and the chat side's own keys
+    <root>/state.json           the rooms the daemon made, their watches and the chat side's keys
     <root>/rooms/<room>/token   the room's token, made once with the room
     <root>/rooms/<room>/daemon.sock
 
@@ -38,14 +38,30 @@ class RoomRecord:
     issue: int | None
     harness: str
     created: float = field(default_factory=time.time)
-    # The last message in either direction: the 24-hour idle limit counts from it.
+    # The last message in either direction, or the last event of a watched pull request: the
+    # 24-hour idle limit counts from it.
     last_message: float = field(default_factory=time.time)
+
+
+@dataclass
+class Watch:
+    """A pull request a room's session asked to be told about."""
+
+    repo: str
+    number: int
+    # The head commit whose finished checks the session was told of; empty before the first.
+    told: str = ""
+    # The room was told that it can't be read. A read that works clears it.
+    unreadable: bool = False
 
 
 @dataclass
 class Store:
     root: Path
     rooms: dict[str, RoomRecord] = field(default_factory=dict[str, RoomRecord])
+    # Each room's watches, by its name. In state.json they are beside the rooms, not in them: a
+    # daemon from before them reads the file too, and fails on a room's key it doesn't know.
+    watches: dict[str, list[Watch]] = field(default_factory=dict[str, list[Watch]])
     # The chat side's own keys (the lobby's and the Space's Matrix IDs, a room's Matrix ID).
     meta: dict[str, str] = field(default_factory=dict[str, str])
 
@@ -71,6 +87,9 @@ class Store:
             if data.get("version") != STATE_VERSION:
                 raise StoreError(f"{store.state_file}: version {data.get('version')!r}")
             store.rooms = {n: RoomRecord(**r) for n, r in data.get("rooms", {}).items()}
+            store.watches = {
+                n: [Watch(**w) for w in ws] for n, ws in data.get("watches", {}).items()
+            }
             store.meta = dict(data.get("meta", {}))
         return store
 
@@ -78,6 +97,7 @@ class Store:
         data = {
             "version": STATE_VERSION,
             "rooms": {n: asdict(r) for n, r in sorted(self.rooms.items())},
+            "watches": {n: [asdict(w) for w in ws] for n, ws in sorted(self.watches.items()) if ws},
             "meta": dict(sorted(self.meta.items())),
         }
         tmp = self.state_file.with_suffix(".tmp")
@@ -104,6 +124,7 @@ class Store:
 
     def forget(self, room: str) -> None:
         self.rooms.pop(room, None)
+        self.watches.pop(room, None)
         for key in [k for k in self.meta if k.startswith(f"room:{room}:")]:
             del self.meta[key]
         shutil.rmtree(self.room_dir(room), ignore_errors=True)

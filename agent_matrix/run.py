@@ -65,6 +65,7 @@ async def serve(args: argparse.Namespace) -> None:
         tasks = [
             loop.create_task(chat.sync_forever(daemon)),
             loop.create_task(daemon.run()),
+            loop.create_task(daemon.watch()),
             loop.create_task(stop.wait()),
         ]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

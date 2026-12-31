@@ -75,7 +75,8 @@ def test_the_command_line_isolates_the_session(tmp_path: Path) -> None:
     for flag in ("--strict-mcp-config", "--dangerously-load-development-channels"):
         assert flag in line
     assert line[line.index("--setting-sources") + 1] == "project,local"
-    assert line[line.index("--allowedTools") + 1] == "mcp__agent-matrix__reply"
+    allowed = line[line.index("--allowedTools") + 1]
+    assert allowed == "mcp__agent-matrix__reply,mcp__agent-matrix__watch_pr"
     assert line[line.index("--dangerously-load-development-channels") + 1] == "server:agent-matrix"
     mcp = config.mcp_config("r", "/s", "/t")["mcpServers"]
     assert list(mcp) == ["agent-matrix"]
