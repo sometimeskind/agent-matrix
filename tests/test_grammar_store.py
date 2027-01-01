@@ -71,6 +71,26 @@ def test_room_grammar(text: str, expected: g.RoomCommand) -> None:
     assert g.parse_room(text) == expected
 
 
+@pytest.mark.parametrize(
+    ("text", "answer", "number"),
+    [
+        ("answer n2xkg53m 2", True, False),
+        (" Answer N2XKG53M not this week\nbut next ", True, False),
+        ("answer n2xkg53m", False, False),
+        ("answer me 2", False, False),
+        ("please answer n2xkg53m 2", False, False),
+        ("!queue answer n2xkg53m 2", False, False),
+        (" 2\n", False, True),
+        ("1 2", False, False),
+        ("2.", False, False),
+        ("2 of them", False, False),
+        ("", False, False),
+    ],
+)
+def test_what_can_answer_a_decision(text: str, answer: bool, number: bool) -> None:
+    assert (g.is_board_answer(text), g.is_number(text)) == (answer, number)
+
+
 def test_the_rooms_help_names_every_command() -> None:
     for command in ("!status", "!mode", "!queue <text>", "!interrupt", "!stop", "resume"):
         assert f"`{command}" in g.ROOM_HELP

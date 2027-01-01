@@ -7,7 +7,7 @@ The homelab's working rooms ([homelab#3249](https://github.com/sometimeskind/hom
 - **`agent-matrix-stub`**: the daemon's side of the protocol with no Matrix behind it, for the tests and for live checks.
 - **`agent-matrix-config`**: writes a session's `mcp.json` and `settings.json` and prints its command line.
 
-- **`agent-matrix-daemon`**: the lobby daemon (homelab#4021, chunk 8 of homelab#3249), the one process that holds `@pilot`'s Matrix connection and links it to the rooms' sessions. Its core is `daemon`, `grammar`, `store` and `host`; its Matrix side is `matrix`.
+- **`agent-matrix-daemon`**: the lobby daemon (homelab#4021, chunk 8 of homelab#3249), the one process that holds `@pilot`'s Matrix connection and links it to the rooms' sessions. Its core is `daemon`, `grammar`, `board`, `store` and `host`; its Matrix side is `matrix`.
 - **`agent-matrix-reader`**: a read-only MCP server over GitHub issues and the board, for the lobby's agent (homelab#4487).
 
 The session's container is chunk 7 (homelab#3998).
@@ -71,9 +71,30 @@ A lobby message the grammar refuses goes to the lobby's agent (homelab#4487; the
 One room can be standing: Operations, on `sometimeskind/homelab` with no issue (homelab#4821). It is made with `--board-bot`, the user ID of the factory board's bot; without that setting no such room is made and nothing else changes. Taking the setting away later leaves a room that was made.
 
 - **Made once,** at the first start with the setting, in the Space, under the alias `#operations:<server>`, inviting the operator and the board's bot. It outlives a restart, and unlike another room it isn't forgotten when the host has no pod or volume for it. In the lobby's commands its name is `operations`. If it can't be made, the lobby says so, the other rooms are served, and the next start tries again.
-- **The board's bot** can post in it and read it, and has no power there. The daemon doesn't read its posts yet: only the operator counts here too.
+- **The board's bot** can post in it and read it, and has no power there. The daemon hears it in this room only, and only as [events](#the-boards-posts).
 - **Its limits:** the session doesn't count towards the four live ones, so it starts beside them and takes no place from them. The memory floor and the 24-hour idle stop hold.
 - **A message to its stopped session starts it,** and is delivered once the session runs and its channel is connected. Until the first message the session is stopped. Messages sent meanwhile wait with it and keep their order. If the session can't start, or its channel isn't connected 60 s after the start, the room says why and that the message wasn't delivered. The waiting messages are kept in memory only: a daemon that is stopped says in the room that they weren't delivered, and one that is killed says nothing. In every other room a message to a stopped session still gets a notice to send `resume`.
+
+#### The board's posts
+
+Each post of the board carries the field `id.prins.event` in its content: `{"kind": …, "item": …, "cause": …}`, `item` and `cause` where they apply. The contract is homelab#4820's, as decided on the board in j9gazht5 (homelab#4821). A post by anyone else, one in another room, one without the field and an edit are ignored.
+
+| Kind | Reaches the session |
+|---|---|
+| `incident-start`; `pause` with the cause `tripwire` or `incident` | at once: it wakes the session |
+| `incident-close`, `incident-postmortem`, `incident-update`, `pause` with any other cause, `resume`, `gate`, `gate-open`, `decision`, `decision-closed`, `answer-result`, `brief`, and any kind not named here | just before the operator's next message |
+
+- **A post that wakes** starts the session if it was stopped. The session is asked to look into the event without changing anything, which is a request and not a lock, and to give a short take.
+  - **The take** goes in the event's thread as a notice, so it doesn't push. So does the turn's last message without a `reply`. An operator's message during that turn is answered where it was written, as always; what the session replies to the post itself (by its `chat_id`) still goes in the thread.
+  - **When it goes:** when no turn is running, so the take gets a turn of its own.
+  - **When it can't:** if the session can't start or connect, a notice in the event's thread says why, and the event is told with the missed ones. So is one that is over 30 minutes old when the daemon sees it, which wakes nothing.
+- **Missed posts** are told once, just before the operator's next message, oldest first: the newest 50 at most, with how many were left out. A post is cut at 4,000 characters, and all of them together stop at 100,000, which then counts as left out.
+  - **Where they are kept:** in Matrix. The daemon reads them back after a mark. `state.json` holds the mark and message IDs, never their text, and neither does the journal.
+  - **If they can't be read** within 20 s, the message goes without them, the session is told so, and they come with a later message.
+- **They are information.** The session gets them from `user="board"`, every line quoted, never as the operator's. They settle no approval, question or plan.
+- **In an event's thread,** the operator's message comes with that event's text, each time.
+- **An answer to a decision** is the board's to read, and stays out of the session: a number sent as a reply to a `decision` post or in its thread, and `answer <id> <number or text>` anywhere in the room. A bare number anywhere else answers the session's open question. When what a number replies to can't be read, a notice says so and nothing is answered.
+- **After a daemon restart** in the middle of a take, the rest of it goes to the main timeline.
 
 ### Watched pull requests
 
@@ -102,7 +123,7 @@ Other fields are dropped, and a value other than these counts as a failed read. 
 `@pilot` is an application service with no URL. Every request carries the registration's `as_token` and `?user_id=<the bot>`, and the bot polls `/sync` (homelab `docs/matrix/README.md`, The bots).
 
 - **Rooms:** a Space, "Working rooms", made at the first start with the lobby in it, and a room per session in the Space. Each room invites the operator only ([the Operations room](#the-operations-room) the board's bot too), gives the operator power level 100 (the bot, as creator, outranks it), and is not encrypted. Their IDs are kept in `state.json`.
-- **Only the operator counts.** Other senders' messages and reactions are dropped. 👍 allows and 👎 denies, with any skin tone.
+- **Only the operator counts.** Other senders' messages and reactions are dropped, except [the board's posts](#the-boards-posts), which are events and no messages. 👍 allows and 👎 denies, with any skin tone.
 - **Not passed on:**
   - an edit (send the message again);
   - an image or a file (text only, for now);
@@ -121,7 +142,7 @@ agent-matrix-daemon --state-dir /var/lib/agent-matrix --homeserver https://matri
   --user-id @pilot:matrix.example --operator @me:matrix.example --as-token-file /run/secrets/as-token
 ```
 
-`--board-bot @factory:matrix.example`, which is optional, makes [the Operations room](#the-operations-room). The token comes from `--as-token-file` or `AGENT_MATRIX_AS_TOKEN`, which it removes from its environment once read. It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
+`--board-bot @factory:matrix.example`, which is optional, makes [the Operations room](#the-operations-room) and names whose posts are heard there. The token comes from `--as-token-file` or `AGENT_MATRIX_AS_TOKEN`, which it removes from its environment once read. It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
 
 ## The reader
 
@@ -180,6 +201,7 @@ Each frame is one JSON object on its own line, over the daemon's unix socket. A 
 | daemon → channel | `message` (`text`, `chat_id`) | the operator's message, into the session |
 | daemon → channel | `permission` (`request_id`, `behavior`) | settle a permission prompt |
 | daemon → channel | `notice` (`text`, `chat_id`) | the daemon's own message, into the session with `user="daemon"`: an event of a watched pull request |
+| daemon → channel | `board` (`text`, `chat_id`) | [the board's posts](#the-boards-posts), into the session with `user="board"`. For one that wakes it, `chat_id` is the post's message ID, and a `reply` with it is the take |
 | channel → daemon | `reply` (`text`, `chat_id`) | the session's answer |
 | channel → daemon | `watch_pr` (`id`, `repo`, `number`) → `watch_answer` (`id`, `ok`, `text`) | watch a pull request; `ok` is false when it isn't watched, and `text` is what the tool gives the session |
 | channel → daemon | `permission_request` (`request_id`, `tool_name`, `description`, `input_preview`, `replay`) | a prompt is waiting; `replay` when sent again after a reconnect |

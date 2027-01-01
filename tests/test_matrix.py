@@ -13,12 +13,13 @@ from typing import Any
 import httpx2
 import pytest
 
+from agent_matrix.board import BoardPost, Missed
 from agent_matrix.daemon import LOBBY, OPERATIONS, Daemon
 from agent_matrix.host import LobbyAnswer
 from agent_matrix.matrix import MatrixChat, MatrixConfig, MatrixError, reaction_verdict, render
 from agent_matrix.store import RoomRecord, Store
 from tests.conftest import Clock
-from tests.test_daemon import FakeHost
+from tests.test_daemon import FakeChat, FakeHost, Rig
 
 BOT = "@pilot:example.org"
 OPERATOR = "@tom:example.org"
@@ -44,6 +45,33 @@ class FakeMatrix:
     membership: str = "join"  # the operator's, in every room
     aliases: dict[str, str] = field(default_factory=dict[str, str])  # alias -> room ID
     creator: str = "@pilot:example.org"  # every room's
+    # Each room's events as the syncs served them, and how many there were at each sync token.
+    history: list[tuple[str, dict[str, Any]]] = field(
+        default_factory=list[tuple[str, dict[str, Any]]]
+    )
+    tokens: dict[str, int] = field(default_factory=lambda: {"b0": 0})
+    page: int = 100  # what /messages gives at once
+
+    def serve(self, data: dict[str, Any]) -> dict[str, Any]:
+        for room_id, room in data["rooms"]["join"].items():
+            self.history += [(room_id, e) for e in room["timeline"]["events"]]
+        self.tokens[data["next_batch"]] = len(self.history)
+        return data
+
+    def read_back(self, room_id: str, params: dict[str, str]) -> dict[str, Any]:
+        assert params["dir"] == "f"
+        start, stop = (self.tokens[params[k]] for k in ("from", "to"))
+        senders = json.loads(params["filter"])["senders"]
+        found = [
+            (i, e)
+            for i, (room, e) in enumerate(self.history[:stop])
+            if i >= start and room == room_id and e["sender"] in senders
+        ][: self.page]
+        if not found:
+            return {"chunk": [], "start": params["from"]}
+        end = f"p{found[-1][0] + 1}"
+        self.tokens[end] = found[-1][0] + 1
+        return {"chunk": [e for _, e in found], "start": params["from"], "end": end}
 
     def sent(self, kind: str = "send") -> list[Request]:
         return [r for r in self.requests if f"/{kind}/" in r.path]
@@ -104,11 +132,19 @@ class FakeMatrix:
             txn = path.rsplit("/", 1)[1]
             event = self.events.setdefault(txn, f"$e{len(self.events)}")
             return httpx2.Response(200, json={"event_id": event})
+        if path.endswith("/messages"):
+            return httpx2.Response(200, json=self.read_back(path.split("/")[2], params))
+        if "/event/" in path:
+            _, _, room_id, _, event_id = path.split("/")
+            for room, e in self.history:
+                if room == room_id and e.get("event_id") == event_id:
+                    return httpx2.Response(200, json=e)
+            return httpx2.Response(404, json={"errcode": "M_NOT_FOUND", "error": "none"})
         if path == "/sync":
             if "since" not in params:
                 return httpx2.Response(200, json={"next_batch": "b0"})
             if self.syncs:
-                return httpx2.Response(200, json=self.syncs.pop(0))
+                return httpx2.Response(200, json=self.serve(self.syncs.pop(0)))
             await asyncio.sleep(0.05)
             return httpx2.Response(200, json={"next_batch": params["since"]})
         return httpx2.Response(200, json={})
@@ -118,14 +154,22 @@ class FakeMatrix:
 class Recorder:
     calls: list[tuple[Any, ...]] = field(default_factory=list[tuple[Any, ...]])
     slow_first: bool = False
+    replies: list[str | None] = field(default_factory=list[str | None])
+    posts: list[tuple[str, BoardPost]] = field(default_factory=list[tuple[str, BoardPost]])
 
     async def lobby(self, text: str) -> None:
         self.calls.append(("lobby", text))
 
-    async def room_message(self, name: str, text: str, thread: str | None = None) -> None:
+    async def room_message(
+        self, name: str, text: str, thread: str | None = None, reply_to: str | None = None
+    ) -> None:
         if self.slow_first and not self.calls:
             await asyncio.sleep(0.1)
         self.calls.append(("room", name, text, thread))
+        self.replies.append(reply_to)
+
+    def board_post(self, name: str, post: BoardPost) -> None:
+        self.posts.append((name, post))
 
     async def reaction(self, name: str, message_id: str, allow: bool) -> None:
         self.calls.append(("reaction", name, message_id, allow))
@@ -168,6 +212,13 @@ def event(
         "origin_server_ts": int(ts * 1000),
         "content": {"msgtype": "m.text", "body": body, **(extra or {})},
     }
+
+
+def posted(
+    body: str, kind: str, sender: str = BOARD, ts: float = 1_000_000.0, **fields: Any
+) -> dict[str, Any]:
+    """A post of the board, with the field its contract names."""
+    return event(body, sender=sender, ts=ts, extra={"id.prins.event": {"kind": kind, **fields}})
 
 
 def reaction(target: str, key: str, sender: str = OPERATOR) -> dict[str, Any]:
@@ -441,6 +492,138 @@ async def test_a_rooms_events_keep_their_order(chat: MatrixChat, server: FakeMat
     assert [c[2] for c in rec.calls] == ["one", "two"]
 
 
+# --- the board's posts ------------------------------------------------------------------------
+
+EVE = "@eve:example.org"
+OPS_ROOM, OTHER_ROOM = "!r3:example.org", "!r4:example.org"
+
+
+async def standing(chat: MatrixChat, server: FakeMatrix, *batches: dict[str, Any]) -> Recorder:
+    """As `synced`, with the standing room and one other."""
+    rec = Recorder()
+    await chat.setup()
+    await chat.make_room(STANDING)
+    await chat.make_room(RoomRecord("homelab-12", "sometimeskind/homelab", 12, "claude"))
+    await chat.sync_once(rec)
+    server.syncs = list(batches)
+    for _ in batches:
+        await chat.sync_once(rec, timeout_ms=0)
+    await chat.drain()
+    return rec
+
+
+async def test_only_the_boards_posts_in_the_standing_room_are_heard(
+    chat: MatrixChat, server: FakeMatrix
+) -> None:
+    edit = posted("edited", "incident-start")
+    edit["content"]["m.relates_to"] = {"rel_type": "m.replace", "event_id": "$xpage"}
+    elsewhere = [posted("elsewhere", "incident-start"), reaction("$e5", "👍", sender=BOARD)]
+    rec = await standing(chat, server, batch(1, {
+        OPS_ROOM: [
+            posted("eve", "incident-start", sender=EVE),
+            event("fieldless", sender=BOARD),
+            posted("page", "incident-start", item="n2xkg53m"),
+            reaction("$e5", "👍", sender=BOARD),
+            edit,
+        ],
+        OTHER_ROOM: elsewhere,
+        "!r2:example.org": elsewhere,
+    }))  # fmt: skip
+    page = BoardPost("$xpage", "incident-start", "page", item="n2xkg53m", at=1_000_000.0)
+    assert rec.posts == [(OPERATIONS, page)]
+    assert rec.calls == []
+    assert (await chat.missed(frozenset())).posts == (page,)
+
+
+async def test_missed_posts_are_read_back_once(
+    chat: MatrixChat, server: FakeMatrix, clock: Clock
+) -> None:
+    server.page = 2
+    await standing(
+        chat,
+        server,
+        batch(1, {OPS_ROOM: [posted(f"text-{n}", "gate") for n in range(3)]}),
+        batch(2, {OPS_ROOM: [event("hi"), posted("text-3", "brief"), posted("text-4", "gate")]}),
+    )
+    assert "text-" not in chat.store.state_file.read_text()
+    # The mark outlives a restart.
+    again = make_chat(Store.load(chat.store.root), server, clock)
+    missed = await again.missed(frozenset())
+    assert [p.text for p in missed.posts] == [f"text-{n}" for n in range(5)]
+    assert missed.left_out == 0
+    assert await again.missed(frozenset()) == missed  # until they are handed over
+    again.handed_over(missed.ids, missed.mark)
+    assert (await again.missed(frozenset())).posts == ()
+    server.syncs = [batch(3, {OPS_ROOM: [posted("text-5", "gate")]})]
+    await again.sync_once(Recorder(), timeout_ms=0)
+    assert [p.text for p in (await again.missed(frozenset())).posts] == ["text-5"]
+    assert "text-" not in again.store.state_file.read_text()
+    await again.close()
+
+
+async def test_the_newest_fifty_missed_posts_are_kept(chat: MatrixChat, server: FakeMatrix) -> None:
+    posts = [posted(f"text-{n}", "gate") for n in range(53)]
+    await standing(chat, server, batch(1, {OPS_ROOM: posts}))
+    missed = await chat.missed(frozenset())
+    assert (len(missed.posts), missed.left_out) == (50, 3)
+    assert (missed.posts[0].text, missed.posts[-1].text) == ("text-3", "text-52")
+    # Those left out don't come later.
+    chat.handed_over(missed.ids, missed.mark)
+    assert await chat.missed(frozenset()) == Missed(mark="b1")
+
+
+async def test_a_post_that_waits_by_itself_is_not_among_the_missed(
+    chat: MatrixChat, server: FakeMatrix
+) -> None:
+    posts = [posted("one", "gate"), posted("wake", "incident-start"), posted("two", "gate")]
+    await standing(chat, server, batch(1, {OPS_ROOM: posts}))
+    missed = await chat.missed(frozenset({"$xwake"}))
+    assert [p.text for p in missed.posts] == ["one", "two"]
+    chat.handed_over(missed.ids, missed.mark)
+    # It never reached the session: it is the only one still missed.
+    missed = await chat.missed(frozenset())
+    assert [p.text for p in missed.posts] == ["wake"]
+    chat.handed_over(("$xwake",))
+    missed = await chat.missed(frozenset())
+    assert missed.posts == ()
+    chat.handed_over(missed.ids, missed.mark)
+    assert chat.store.meta["room:operations:handed"] == ""
+    assert chat.store.meta["room:operations:mark"] == "b1"
+
+
+async def test_an_old_post_wakes_nothing_and_is_missed(
+    chat: MatrixChat, server: FakeMatrix, clock: Clock
+) -> None:
+    old = posted("page", "incident-start", ts=clock.now - 3600)
+    rec = await standing(chat, server, batch(1, {OPS_ROOM: [old]}))
+    assert rec.posts == []
+    assert [p.text for p in (await chat.missed(frozenset())).posts] == ["page"]
+    assert not [m for m in server.messages() if m["room"] == OPS_ROOM]
+
+
+async def test_a_message_names_what_it_replies_to(chat: MatrixChat, server: FakeMatrix) -> None:
+    reply = {"m.relates_to": {"m.in_reply_to": {"event_id": "$d"}}}
+    rec = await standing(chat, server, batch(1, {
+        OPS_ROOM: [event("2", extra=reply), event("3", extra=in_thread("$d")), event("4")],
+    }))  # fmt: skip
+    assert rec.calls == [
+        ("room", OPERATIONS, "2", None),
+        ("room", OPERATIONS, "3", "$d"),
+        ("room", OPERATIONS, "4", None),
+    ]
+    assert rec.replies == ["$d", None, None]
+
+
+async def test_a_message_is_looked_up_as_a_post(chat: MatrixChat, server: FakeMatrix) -> None:
+    posts = [posted("page", "decision"), event("mine")]
+    await standing(chat, server, batch(1, {OPS_ROOM: posts}))
+    post = await chat.board_post("$xpage")
+    assert post is not None and post.kind == "decision"
+    assert await chat.board_post("$xmine") is None
+    with pytest.raises(MatrixError, match="404"):
+        await chat.board_post("$xgone")
+
+
 # --- end to end -------------------------------------------------------------------------------
 
 
@@ -496,6 +679,45 @@ async def test_the_standing_room_hears_the_operator_only_end_to_end(
         said = server.messages()[-1]
         assert (said["room"], said["msgtype"]) == (room, "m.notice")
         assert said["body"].endswith("Your message wasn't delivered.")
+    finally:
+        await daemon.close()
+
+
+async def test_the_board_wakes_the_session_end_to_end(
+    chat: MatrixChat, server: FakeMatrix, clock: Clock
+) -> None:
+    host = FakeHost()
+    daemon = Daemon(chat.store, host, chat, operations=True, clock=clock)
+    rig = Rig(daemon, host, FakeChat(), chat.store)
+    await chat.setup()
+    await daemon.start()
+    try:
+        await chat.sync_once(daemon)
+        posts = [posted("closed", "gate"), posted("page", "incident-start", item="n2xkg53m")]
+        server.syncs = [batch(1, {OPS_ROOM: posts})]
+        await chat.sync_once(daemon, timeout_ms=0)
+        channel = await rig.channel(OPERATIONS)
+        woken = await channel.recv()
+        assert (woken["type"], woken["chat_id"]) == ("board", "$xpage")
+        assert "incident-start, item n2xkg53m" in woken["text"] and "> page" in woken["text"]
+        assert "> closed" not in woken["text"]
+        await channel.send({"type": "reply", "text": "the proxy is down", "chat_id": "$xpage"})
+        async with asyncio.timeout(5):
+            while server.messages()[-1]["body"] != "the proxy is down":
+                await asyncio.sleep(0.01)
+        take = server.messages()[-1]
+        assert (take["room"], take["msgtype"]) == (OPS_ROOM, "m.notice")
+        assert take["m.relates_to"]["event_id"] == "$xpage"
+
+        server.syncs = [batch(2, {OPS_ROOM: [event("why?")]})]
+        await chat.sync_once(daemon, timeout_ms=0)
+        news, message = await channel.recv(), await channel.recv()
+        assert news["type"] == "board" and "> closed" in news["text"]
+        assert "> page" not in news["text"]  # it went by itself
+        assert message == {"type": "message", "text": "why?", "chat_id": OPERATIONS}
+        await chat.drain()
+        assert chat.store.meta["room:operations:mark"] == "b2"
+        assert "closed" not in chat.store.state_file.read_text()
     finally:
         await daemon.close()
 

@@ -3,7 +3,7 @@
 One JSON object per line over a unix socket. A process opens with a `hello` that names its
 room and carries the room's token; the daemon answers `welcome` or `refused`. After that:
 
-- the channel holds one long-lived connection: the daemon sends `message`, `notice`,
+- the channel holds one long-lived connection: the daemon sends `message`, `notice`, `board`,
   `permission` and `watch_answer`, the channel sends `reply`, `permission_request` and
   `watch_pr`;
 - each hook call opens its own connection, sends one frame and, for a question or a plan,
