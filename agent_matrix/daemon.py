@@ -165,6 +165,8 @@ class Room:
     # What `!queue` holds until the running turn ends, each text with its thread. In memory only,
     # as all message text.
     held: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
+    # How often what was held went to the session.
+    held_sent: int = 0
     # The session has started and its watches weren't checked since.
     watches_due: bool = False
     # Held while the room's watches are checked, so two checks never tell one event twice.
@@ -755,6 +757,8 @@ class Daemon:
         # What the interrupted turn waits for. A turn that starts meanwhile keeps its own.
         waiting = list(room.pending.values())
         before, room.in_turn = room.in_turn, None
+        # The turn's own `Stop` can still come, and then sends what is held before this does.
+        held_sent = room.held_sent
         try:
             await self.host.keys(room.name, "Escape")
         except HostError as e:
@@ -779,10 +783,15 @@ class Daemon:
                     p.writer.close()
         if room.in_turn is None:
             await self._typing(room.name, False)  # no Stop hook comes for an interrupted turn
-        if await self._send_held(room):
-            await self._notice(room.name, "Interrupted. What was held is sent.")
-        else:
-            await self._notice(room.name, "Interrupted. The session waits for your next message.")
+        await self._send_held(room)
+        text = "Interrupted."
+        if room.held_sent != held_sent:
+            text += " What was held is sent."
+        elif room.state == "running" and room.held:
+            text += " What was held is still held, and goes when the running turn ends."
+        elif room.state == "running" and not room.in_turn:
+            text += " The session waits for your next message."
+        await self._notice(room.name, text)
 
     async def _stop_session(
         self, room: Room, why: str, cause: Literal["stop", "!stop", "idle"]
@@ -971,25 +980,25 @@ class Daemon:
         more = f" {n} messages are held, and go as one." if n > 1 else ""
         await self._notice(room.name, f"Held until the turn ends.{more}")
 
-    async def _send_held(self, room: Room) -> bool:
-        """Send what is held as one message, now that the turn has ended; False when nothing was
-        sent. It stays held when another turn runs already. A session that is being stopped gets
-        nothing: its end drops what is held."""
+    async def _send_held(self, room: Room) -> None:
+        """Send what is held as one message, now that the turn has ended, and count it in
+        `held_sent`. It stays held when another turn runs already. A session that is being stopped
+        gets nothing: its end drops what is held."""
         if not room.held or room.in_turn or room.state != "running":
-            return False
+            return
         channel = room.channel
         text, thread = "\n\n".join(t for t, _ in room.held), room.held[-1][1]
         if channel is None:
             await self._notice(room.name, f"The session isn't connected. {self._drop_held(room)}")
-            return False
+            return
         # Taken before the send: what is queued while it runs is not part of it.
         held, room.held = room.held, []
         if not await self._send_message(room, channel, text, thread):
             lost = self._not_sent(room, len(held))
             await self._notice(room.name, f"The session's channel dropped. {lost}")
-            return False
+            return
+        room.held_sent += 1
         log.info("room %s: %d held message(s) sent", room.name, len(held))
-        return True
 
     def _drop_held(self, room: Room) -> str:
         """Drop what is held. Gives what to tell the room, or nothing when nothing was held."""
