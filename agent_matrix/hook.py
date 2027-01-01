@@ -70,6 +70,8 @@ def _read(reader: Any) -> Frame:
 def _report(identity: Identity, event: dict[str, Any]) -> None:
     name = event["hook_event_name"]
     frame: Frame = {"type": "event", "event": name, "session_id": event.get("session_id")}
+    if isinstance(event.get("permission_mode"), str):
+        frame["mode"] = event["permission_mode"]
     if name == "SessionStart":
         frame["source"] = event.get("source")
     elif name == "Stop":

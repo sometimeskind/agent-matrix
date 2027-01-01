@@ -11,6 +11,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
@@ -24,8 +25,12 @@ CHECK_TIMEOUT = 60.0
 ASK_TIMEOUT = 180.0
 # A pull request's state, read from GitHub inside the room.
 PR_TIMEOUT = 60.0
+# The queue's two reads; room-session ends each after 50 s at the latest.
+QUEUE_TIMEOUT = 60.0
 # room-session's exit code for a repo GitHub says isn't there; 1 is a check that failed.
 NOT_FOUND_EXIT = 4
+# Its exit code for a session that may not start now; 1 is a state that could not be read.
+HELD_EXIT = 4
 
 
 class HostError(Exception):
@@ -63,6 +68,19 @@ class PullState:
     checks: Literal["pending", "passed", "failed"]
 
 
+@dataclass(frozen=True)
+class QueueItem:
+    """An open `session` item of the board that a room can be made for now."""
+
+    id: str
+    created: float
+    # The issue it is on, if it is on one.
+    repo: str | None
+    issue: int | None
+    summary: str
+    prompt: str
+
+
 class SessionHost(Protocol):
     async def check_repo(self, repo: str) -> None:
         """Return if a room could clone the repo. RepoNotFound if it is definitely not there,
@@ -92,6 +110,15 @@ class SessionHost(Protocol):
     async def ask_lobby(self, message: str, rooms: str) -> LobbyAnswer:
         """The lobby agent's answer to a message, given the room list. The HostError of a call
         that failed is logged, so it holds nothing of what was asked or answered."""
+        ...
+
+    async def session_items(self) -> list[QueueItem]:
+        """The board's open `session` items that are not deferred and wait on no other."""
+        ...
+
+    async def may_start(self) -> str | None:
+        """Why no item may be started now, None when one may. A HostError when that can't be
+        found out."""
         ...
 
     def available_mb(self) -> int: ...
@@ -137,6 +164,25 @@ def _pull_state(out: str) -> PullState:
     if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
         raise bad
     return PullState(state, head, checks)
+
+
+def _queue_items(out: str) -> list[QueueItem]:
+    """Read what `session-items` printed."""
+    try:
+        items: list[QueueItem] = []
+        for row in cast(list[dict[str, Any]], json.loads(out)):
+            ticket: dict[str, Any] = row["ticket"] or {}
+            repo, issue = ticket.get("repo"), ticket.get("number")
+            on_issue = isinstance(repo, str) and type(issue) is int
+            item_id, prompt = row["id"], row["prompt"]
+            if not isinstance(prompt, str) or not re.fullmatch(r"[a-z0-9]{8}", item_id):
+                raise ValueError
+            created = datetime.fromisoformat(row["created"]).timestamp()
+            where = (repo, issue) if on_issue else (None, None)
+            items.append(QueueItem(item_id, created, *where, str(row["summary"]), prompt))
+    except (ValueError, RecursionError, TypeError, KeyError, AttributeError):
+        raise HostError("room-session session-items: the output isn't a list of items") from None
+    return items
 
 
 @dataclass
@@ -219,6 +265,18 @@ class RoomSessionHost:
         if code != 0:
             raise HostError(f"room-session ask-lobby: exit {code}")
         return _lobby_answer(out)
+
+    async def session_items(self) -> list[QueueItem]:
+        return _queue_items(await self._call("session-items", timeout=QUEUE_TIMEOUT))
+
+    async def may_start(self) -> str | None:
+        code, _, err = await self._run("may-start", timeout=QUEUE_TIMEOUT)
+        if code == 0:
+            return None
+        what = err.strip().removeprefix("room-session: ") or f"room-session may-start: exit {code}"
+        if code == HELD_EXIT:
+            return what
+        raise HostError(what)
 
     def available_mb(self) -> int:
         return meminfo_available_mb()

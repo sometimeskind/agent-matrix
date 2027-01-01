@@ -30,6 +30,7 @@ from agent_matrix.host import (
     HostRoom,
     LobbyAnswer,
     PullState,
+    QueueItem,
     RepoNotFound,
     RoomSessionHost,
 )
@@ -67,6 +68,8 @@ class FakeHost:
     answer_problem: HostError | None = None
     answer_gate: asyncio.Event | None = None  # the agent answers once it is set
     asked_host: RoomSessionHost | None = None  # asks this one instead, with a stand-in command
+    items: list[QueueItem] | HostError = field(default_factory=list[QueueItem])
+    held: str | HostError | None = None
     pull: PullState | HostError = field(default_factory=lambda: PullState("open", HEAD, "pending"))
 
     async def pr_state(self, room: str, repo: str, number: int) -> PullState:
@@ -116,7 +119,7 @@ class FakeHost:
 
     async def keys(self, room: str, *keys: str) -> None:
         self.calls.append(("keys", room, *keys))
-        if keys in (("Down",), ("BTab",)) and len(self.screens) > 1:
+        if keys in (("Down",), ("BTab",), ("Enter",)) and len(self.screens) > 1:
             self.screens.pop(0)
 
     async def screen(self, room: str) -> str:
@@ -127,6 +130,17 @@ class FakeHost:
 
     async def list(self) -> dict[str, HostRoom]:
         return {r: HostRoom(r, up) for r, up in self.running.items()}
+
+    async def session_items(self) -> list[QueueItem]:
+        if isinstance(self.items, HostError):
+            raise self.items
+        return list(self.items)
+
+    async def may_start(self) -> str | None:
+        self.calls.append(("may_start",))
+        if isinstance(self.held, HostError):
+            raise self.held
+        return self.held
 
     def available_mb(self) -> int:
         if self.memory_problem:
@@ -264,6 +278,11 @@ class Rig:
         await self.chat.wait(
             lambda s: s in self.chat.said[before:] and ("ready" in s.text or "didn't" in s.text)
         )
+
+    async def chat_typing(self) -> None:
+        async with asyncio.timeout(5):
+            while (ROOM, True) not in self.chat.typing_log:
+                await asyncio.sleep(0.01)
 
     async def ask(self, text: str) -> list[Said]:
         """Send the lobby a question and give what the lobby got for it, once it is answered."""
@@ -904,6 +923,40 @@ async def test_plan_allowed_with_the_dialogs_keys(rig: Rig) -> None:
     assert await hook.recv() == {"type": "verdict", "behavior": "allow"}
     keys = [c[2:] for c in rig.host.calls if c[0] == "keys"]
     assert keys == [("Down",), ("Enter",)]
+
+
+async def approve_plan(rig: Rig, mode: str, after: list[str]) -> list[tuple[str, ...]]:
+    """Approve a plan in a session whose last turn began in `mode`; gives the keys it took."""
+    await rig.new()
+    event: Frame = {"type": "event", "event": "UserPromptSubmit", "session_id": "s", "mode": mode}
+    (await rig.hook(event)).close()
+    await rig.chat_typing()
+    # A later turn begins in plan mode, which says nothing of the mode to go back to.
+    (await rig.hook({**event, "mode": "plan"})).close()
+    rig.host.screens = [DIALOG.format(" ", "\u276f"), *after]
+    hook = await rig.hook({"type": "plan", "plan": "1. do it"})
+    said = await rig.chat.wait(lambda s: "Plan" in s.text)
+    assert ("goes on in auto mode" in said.text) is (mode == "auto")
+    await rig.daemon.reaction(ROOM, said.id, allow=True)
+    assert (await hook.recv())["behavior"] == "allow"
+    return [c[2:] for c in rig.host.calls if c[0] == "keys"]
+
+
+async def test_a_plan_approved_in_an_auto_room_leaves_it_in_auto(rig: Rig) -> None:
+    keys = await approve_plan(rig, "auto", [CYCLE[1], CYCLE[2], CYCLE[3]])
+    assert keys == [("Enter",), ("BTab",), ("BTab",)]
+    assert screen_mode(await rig.host.screen(ROOM)) == "auto"
+    assert "Plan" in rig.chat.last().text  # nothing more to say
+
+
+async def test_a_plan_approved_in_a_manual_room_leaves_it_in_manual(rig: Rig) -> None:
+    assert await approve_plan(rig, "default", [CYCLE[1], CYCLE[2], CYCLE[3]]) == [("Enter",)]
+
+
+async def test_a_plan_whose_auto_mode_isnt_reached_says_so(rig: Rig) -> None:
+    rig.daemon.plan_dialog_wait = 0.3
+    assert await approve_plan(rig, "auto", ["no mode here"]) == [("Enter",)]
+    assert "Send `!mode auto`" in rig.chat.last().text
 
 
 async def test_plan_dialog_missing_is_said(rig: Rig) -> None:
@@ -2509,3 +2562,407 @@ async def test_real_channel_watches_and_names_the_daemon(
     note = await client.notification("notifications/claude/channel", timeout=10)
     assert note["params"] == {"content": line, "meta": {"chat_id": ROOM, "user": "daemon"}}
     assert rig.chat.last().text == line and rig.chat.last().notice
+
+
+# --- the queue of session items ---------------------------------------------------------------
+
+HOUR = 3600.0
+STARTED_BY_QUEUE = "The daemon started this room for the board's session item"
+
+
+def item(n: int, issue: int | None = None, repo: str = "sometimeskind/homelab") -> QueueItem:
+    """An item made `n` hours after the clock's start, on an issue of its own if none is given."""
+    issue = 100 + n if issue is None else issue
+    return QueueItem(f"item000{n}", n * HOUR, repo, issue, f"Do {n}", f"the prompt of {n}")
+
+
+def queue_rooms(rig: Rig) -> list[str]:
+    return [r.auto.item for r in rig.daemon.rooms.values() if r.auto is not None]
+
+
+async def until(pred: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not pred():
+            await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+async def auto(rig: Rig, clock: Clock) -> AsyncIterator[Rig]:
+    """A daemon whose queue has two slots and three items."""
+    rig.host.items = [item(1), item(3), item(2)]
+    await requeue(rig, clock)
+    yield rig
+    await rig.daemon.close()
+
+
+async def requeue(rig: Rig, clock: Clock, slots: int = 2) -> None:
+    await rig.daemon.close()
+    rig.store = Store.load(rig.store.root)
+    rig.daemon = Daemon(
+        rig.store, rig.host, rig.chat, auto_slots=slots, death_grace=0.05, connect_wait=5.0,
+        turn_wait=0.0, clock=clock,
+    )  # fmt: skip
+    await rig.daemon.start()
+
+
+async def start_item(rig: Rig, room: str) -> Peer:
+    """Let the queue start its next item, in `room`, and give the session its prompt."""
+    await rig.daemon.check_queue()
+    await until(lambda: rig.daemon.rooms[room].state == "running")
+    channel = await rig.channel(room)
+    frame = await channel.recv()
+    assert frame["type"] == "queue" and STARTED_BY_QUEUE in frame["text"]
+    await until(lambda: rig.daemon.rooms[room].prompt is None)
+    return channel
+
+
+async def room_turn(rig: Rig, room: str, event: str = "Stop") -> None:
+    (await rig.hook({"type": "event", "event": event, "session_id": "s"}, room)).close()
+    await until(lambda: rig.daemon.rooms[room].in_turn is (event != "Stop"))
+
+
+def why(rig: Rig) -> str:
+    return rig.daemon.auto_why
+
+
+async def test_the_newest_item_starts_first_and_gets_its_prompt(
+    auto: Rig, journal: Journal
+) -> None:
+    channel = await start_item(auto, "homelab-103")
+    assert queue_rooms(auto) == ["item0003"]
+    assert ("start", "homelab-103", "sometimeskind/homelab", "claude", "103") in auto.host.calls
+    await start_item(auto, "homelab-102")
+    assert queue_rooms(auto) == ["item0003", "item0002"]
+    lobby = [s.text for s in auto.chat.said if s.room == LOBBY]
+    assert lobby[0] == "Started `homelab-103` for board item `item0003`: Do 3"
+    journal.one("room homelab-103: made for sometimeskind/homelab#103, item item0003")
+    assert not any("the prompt of" in line for line in journal.lines())
+    assert "the prompt of" not in auto.store.state_file.read_text()
+    # It isn't the operator's: a reply to it goes to the main timeline, and nothing was approved.
+    await channel.send({"type": "reply", "text": "on it", "chat_id": "homelab-103"})
+    assert (await auto.chat.wait(lambda s: s.text == "on it")).thread is None
+
+
+async def test_without_slots_the_queue_is_left_alone(rig: Rig) -> None:
+    rig.host.items = [item(1)]
+    await rig.daemon.check_queue()
+    assert not rig.daemon.rooms and ("may_start",) not in rig.host.calls
+    await rig.daemon.lobby("auto")
+    assert "isn't set up" in rig.chat.last(LOBBY).text
+
+
+async def test_the_slots_and_the_four_live_sessions_limit_new_starts(auto: Rig) -> None:
+    await start_item(auto, "homelab-103")
+    await start_item(auto, "homelab-102")
+    await auto.daemon.check_queue()
+    assert len(auto.daemon.rooms) == 2 and "all their slots (2)" in why(auto)
+    # The operator's rooms take places of the four, never the queue's own.
+    await auto.daemon.lobby("stop homelab-102")
+    for n in (11, 12, 13):
+        await auto.new(f"new homelab {n}")
+    await auto.daemon.check_queue()
+    assert queue_rooms(auto) == ["item0003", "item0002"] and "4 sessions are live" in why(auto)
+
+
+async def test_memory_holds_the_queue(auto: Rig) -> None:
+    auto.host.memory_mb = 1000
+    await auto.daemon.check_queue()
+    assert not auto.daemon.rooms and "under the floor" in why(auto)
+
+
+@pytest.mark.parametrize("held", ["the factory is paused", HostError("no answer")])
+async def test_a_held_or_unreadable_factory_starts_nothing(auto: Rig, held: Any) -> None:
+    auto.host.held = held
+    await auto.daemon.check_queue()
+    assert not auto.daemon.rooms and not auto.store.started
+    assert ("paused" if isinstance(held, str) else "can't be read") in why(auto)
+
+
+async def test_an_unreadable_board_starts_and_closes_nothing(auto: Rig) -> None:
+    await start_item(auto, "homelab-103")
+    await room_turn(auto, "homelab-103")
+    auto.host.items = HostError("down")
+    await auto.daemon.check_queue()
+    assert queue_rooms(auto) == ["item0003"] and "can't be read" in why(auto)
+    assert auto.daemon.rooms["homelab-103"].state == "running"
+
+
+async def test_five_waiting_rooms_hold_the_queue(auto: Rig) -> None:
+    auto.host.items = [item(n) for n in range(1, 8)]
+    for n in (7, 6, 5, 4, 3):
+        await start_item(auto, f"homelab-{100 + n}")
+        await auto.daemon.lobby(f"stop homelab-{100 + n}")
+    await auto.daemon.check_queue()
+    assert len(auto.daemon.rooms) == 5 and "5 rooms wait for you" in why(auto)
+    # Once the operator has closed one's item, it waits no more.
+    auto.host.items = [item(n) for n in range(1, 7)]
+    await start_item(auto, "homelab-102")
+
+
+async def test_an_item_is_started_once_also_over_a_restart(auto: Rig, clock: Clock) -> None:
+    auto.host.items = [item(1)]
+    await start_item(auto, "homelab-101")
+    await auto.daemon.lobby("stop homelab-101")
+    await requeue(auto, clock)
+    assert queue_rooms(auto) == ["item0001"]
+    # Not even when its room is gone.
+    del auto.host.running["homelab-101"]
+    await requeue(auto, clock)
+    await auto.daemon.check_queue()
+    assert not auto.daemon.rooms and "no item is left" in why(auto)
+
+
+async def test_an_item_whose_issue_has_a_room_is_left_to_it(auto: Rig) -> None:
+    await auto.new("new homelab 103")
+    await start_item(auto, "homelab-102")
+    assert queue_rooms(auto) == ["item0002"]
+
+
+async def test_an_item_without_an_issue_gets_a_homelab_room(auto: Rig) -> None:
+    auto.host.items = [QueueItem("item0009", 9.0, None, None, "Look", "the prompt")]
+    await start_item(auto, "homelab-1")
+    assert ("start", "homelab-1", "sometimeskind/homelab", "claude", "") in auto.host.calls
+
+
+async def test_an_item_whose_repo_isnt_there_is_passed_over(auto: Rig) -> None:
+    auto.host.repo_problem = RepoNotFound("not found")
+    await auto.daemon.check_queue()
+    assert "`item0003` is passed over" in auto.chat.last(LOBBY).text
+    auto.host.repo_problem = HostError("GitHub can't be reached")
+    await auto.daemon.check_queue()
+    assert not auto.daemon.rooms and auto.store.started == ["item0003"]
+    auto.host.repo_problem = None
+    await start_item(auto, "homelab-102")
+
+
+async def test_a_chat_room_that_cant_be_made_leaves_the_item(auto: Rig) -> None:
+    auto.chat.fail_make = "502"
+    await auto.daemon.check_queue()
+    assert not auto.daemon.rooms and not auto.store.started and not auto.store.autos
+    auto.chat.fail_make = None
+    await start_item(auto, "homelab-103")
+
+
+async def test_a_prompt_lost_with_the_daemon_is_sent_by_the_next(auto: Rig, clock: Clock) -> None:
+    await auto.daemon.check_queue()
+    await until(lambda: auto.daemon.rooms["homelab-103"].state == "running")
+    await requeue(auto, clock)  # before the channel connected
+    auto.store.auto_off = True
+    await start_item(auto, "homelab-103")
+    assert auto.store.autos["homelab-103"].prompted
+
+
+async def test_an_item_whose_pod_was_never_made_is_started_by_the_next_daemon(
+    auto: Rig, clock: Clock
+) -> None:
+    await auto.daemon.check_queue()
+    assert not auto.host.running  # its start has only been asked for
+    await requeue(auto, clock)
+    assert not auto.daemon.rooms and not auto.store.started
+    await start_item(auto, "homelab-103")
+
+
+async def test_an_item_that_never_got_a_session_is_said(auto: Rig) -> None:
+    auto.host.fail_start = "podman: no"
+    await auto.daemon.check_queue()
+    await auto.chat.wait(lambda s: "didn't start" in s.text)
+    await auto.daemon.reconcile()
+    assert "`item0003` never got a session" in auto.chat.last(LOBBY).text
+    auto.store.auto_off = True
+    await auto.daemon.check_queue()
+    assert not auto.daemon.rooms and auto.store.started == ["item0003"]
+
+
+async def test_a_session_that_didnt_start_gets_its_prompt_with_the_next_message(auto: Rig) -> None:
+    auto.host.fail_start = "podman: no"
+    await auto.daemon.check_queue()
+    await auto.chat.wait(lambda s: "didn't start" in s.text)
+    assert auto.daemon.rooms["homelab-103"].waits
+    auto.host.fail_start = None
+    await auto.daemon.room_message("homelab-103", "go on")
+    await until(lambda: auto.daemon.rooms["homelab-103"].state == "running")
+    channel = await auto.channel("homelab-103")
+    assert (await channel.recv())["type"] == "queue"
+    frame = await channel.recv()
+    assert (frame["type"], frame["text"]) == ("message", "go on")
+
+
+async def test_a_waiting_session_gives_its_slot_up_and_a_message_resumes_it(
+    auto: Rig, clock: Clock
+) -> None:
+    room = auto.daemon.rooms
+    await start_item(auto, "homelab-103")
+    await room_turn(auto, "homelab-103", "UserPromptSubmit")
+    clock.now += HOUR
+    await auto.daemon.reconcile()
+    assert room["homelab-103"].state == "running"  # a long turn is no waiting
+    await room_turn(auto, "homelab-103")
+    clock.now += 29 * 60
+    await auto.daemon.reconcile()
+    assert room["homelab-103"].state == "running"
+    clock.now += 60
+    await auto.daemon.reconcile()
+    assert room["homelab-103"].waits
+    assert "A message here starts it again" in auto.chat.last("homelab-103").text
+    await auto.daemon.lobby("list")
+    assert "waits for you (item `item0003`)" in auto.chat.last(LOBBY).text
+
+    await auto.daemon.room_message("homelab-103", "use the second way", thread="$t")
+    await until(lambda: room["homelab-103"].state == "running")
+    channel = await auto.channel("homelab-103")
+    assert (await channel.recv())["text"] == "use the second way"  # and no prompt again
+
+
+async def test_a_message_takes_a_place_over_the_queues_slots(auto: Rig) -> None:
+    await start_item(auto, "homelab-103")
+    await auto.daemon.lobby("stop homelab-103")
+    await start_item(auto, "homelab-102")
+    await start_item(auto, "homelab-101")
+    await auto.daemon.room_message("homelab-103", "go on")
+    await until(lambda: auto.daemon.rooms["homelab-103"].state == "running")
+    assert auto.daemon._live_count() == 3  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_an_open_question_gives_the_slot_up_too(auto: Rig, clock: Clock) -> None:
+    await start_item(auto, "homelab-103")
+    await room_turn(auto, "homelab-103", "UserPromptSubmit")
+    await auto.hook({"type": "question", "questions": QUESTIONS}, "homelab-103")
+    await auto.chat.wait(lambda s: "Question" in s.text)
+    clock.now += 29 * 60
+    await auto.daemon.room_message("homelab-103", "!status")  # the operator is there
+    clock.now += 29 * 60
+    await auto.daemon.reconcile()
+    assert auto.daemon.rooms["homelab-103"].state == "running"
+    clock.now += 60
+    await auto.daemon.reconcile()
+    assert auto.daemon.rooms["homelab-103"].waits
+    assert "answer in words" in auto.chat.last("homelab-103").text
+
+
+async def test_running_checks_keep_the_slot_for_two_hours(auto: Rig, clock: Clock) -> None:
+    channel = await start_item(auto, "homelab-103")
+    await watch(channel)
+    await room_turn(auto, "homelab-103")
+    clock.now += HOUR
+    await auto.daemon.reconcile()
+    assert auto.daemon.rooms["homelab-103"].state == "running"
+    clock.now += HOUR
+    await auto.daemon.reconcile()
+    assert auto.daemon.rooms["homelab-103"].waits
+
+
+async def test_checks_that_finished_keep_it_no_longer(auto: Rig, clock: Clock) -> None:
+    channel = await start_item(auto, "homelab-103")
+    await watch(channel)
+    auto.host.pull = PullState("open", HEAD, "passed")
+    await auto.daemon.check_watches()
+    await room_turn(auto, "homelab-103")
+    clock.now += 31 * 60
+    await auto.daemon.reconcile()
+    assert auto.daemon.rooms["homelab-103"].waits
+
+
+async def test_the_operators_rooms_keep_their_sessions(auto: Rig, clock: Clock) -> None:
+    await auto.new()
+    clock.now += 3 * HOUR
+    await auto.daemon.reconcile()
+    assert auto.daemon.rooms[ROOM].state == "running"
+
+
+async def test_after_a_restart_the_slot_is_kept_longer(auto: Rig, clock: Clock) -> None:
+    await start_item(auto, "homelab-103")
+    await requeue(auto, clock)  # whether a turn runs isn't known now
+    clock.now += HOUR
+    await auto.daemon.reconcile()
+    assert auto.daemon.rooms["homelab-103"].state == "running"
+    clock.now += HOUR
+    await auto.daemon.reconcile()
+    assert auto.daemon.rooms["homelab-103"].waits
+
+
+async def test_a_closed_items_session_stops_at_the_end_of_its_turn(auto: Rig) -> None:
+    await start_item(auto, "homelab-103")
+    await room_turn(auto, "homelab-103", "UserPromptSubmit")
+    auto.store.auto_off = True
+    auto.host.items = [item(1)]
+    await auto.daemon.check_queue()
+    assert auto.daemon.rooms["homelab-103"].state == "running"
+    (await auto.hook({"type": "event", "event": "Stop"}, "homelab-103")).close()
+    await until(lambda: auto.daemon.rooms["homelab-103"].state == "stopped")
+    assert not auto.daemon.rooms["homelab-103"].waits
+    await auto.daemon.lobby("list")
+    assert "closed (item `item0003`)" in auto.chat.last(LOBBY).text
+
+
+async def test_a_closed_items_session_between_turns_stops_at_once(auto: Rig) -> None:
+    await start_item(auto, "homelab-103")
+    await room_turn(auto, "homelab-103")
+    auto.host.items = []
+    await auto.daemon.check_queue()
+    assert auto.daemon.rooms["homelab-103"].state == "stopped"
+
+
+async def test_the_operator_keeps_a_closed_items_session(auto: Rig) -> None:
+    channel = await start_item(auto, "homelab-103")
+    await room_turn(auto, "homelab-103", "UserPromptSubmit")
+    auto.host.items = []
+    await auto.daemon.check_queue()
+    await auto.daemon.room_message("homelab-103", "one more thing")
+    assert (await channel.recv())["text"] == "one more thing"
+    await room_turn(auto, "homelab-103")
+    await auto.daemon.check_queue()
+    assert auto.daemon.rooms["homelab-103"].state == "running"
+
+
+async def test_auto_off_outlives_a_restart_and_new_still_works(auto: Rig, clock: Clock) -> None:
+    await start_item(auto, "homelab-103")
+    await auto.daemon.lobby("auto")
+    said = auto.chat.last(LOBBY).text
+    assert "with 2 slots" in said and "To start: 2" in said and "Next: `item0002`: Do 2" in said
+    assert "the oldest 12 days old" in said and "Live: `homelab-103`" in said
+    await auto.daemon.lobby("auto off")
+    assert "The queue is off" in auto.chat.last(LOBBY).text
+    await requeue(auto, clock)
+    await auto.daemon.check_queue()
+    assert queue_rooms(auto) == ["item0003"]
+    await auto.new()
+    assert auto.daemon.rooms[ROOM].state == "running"
+    await auto.daemon.lobby("auto on")
+    await start_item(auto, "homelab-102")
+
+
+async def test_a_state_file_from_before_the_queue_is_read(rig: Rig) -> None:
+    await rig.new()
+    data = json.loads(rig.store.state_file.read_text())
+    for key in ("autos", "started", "auto_off"):
+        del data[key]
+    rig.store.state_file.write_text(json.dumps(data))
+    store = Store.load(rig.store.root)
+    assert (store.autos, store.started, store.auto_off) == ({}, [], False)
+
+
+ROW = {"id": "abcd2345", "created": "2026-12-31T22:02:03.5+00:00", "summary": "s", "prompt": "p",
+       "ticket": {"repo": "o/r", "number": 7}, "closes_on": None}  # fmt: skip
+
+
+async def test_room_session_host_reads_the_queue(tmp_path: Path) -> None:
+    rows = json.dumps([ROW, {**ROW, "ticket": None}])
+    one, two = await stand_in(tmp_path, f"echo '{rows}'").session_items()
+    assert (one.id, one.repo, one.issue, one.prompt) == ("abcd2345", "o/r", 7, "p")
+    assert one.created == 1798754523.5 and (two.repo, two.issue) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "out", ["", "{}x", "[1]", json.dumps([{**ROW, "id": "../x"}]), json.dumps([{"id": "abcd2345"}])]
+)
+async def test_room_session_host_takes_nothing_else_for_a_queue(tmp_path: Path, out: str) -> None:
+    with pytest.raises(HostError):
+        await stand_in(tmp_path, f"echo '{out}'").session_items()
+
+
+async def test_room_session_host_tells_held_from_unknown(tmp_path: Path) -> None:
+    assert await stand_in(tmp_path, "exit 0").may_start() is None
+    held = stand_in(tmp_path, "echo 'room-session: the factory is paused' >&2; exit 4")
+    assert await held.may_start() == "the factory is paused"
+    with pytest.raises(HostError):
+        await stand_in(tmp_path, "exit 1").may_start()

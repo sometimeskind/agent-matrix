@@ -19,14 +19,14 @@ The core takes the operator's lobby messages, room messages and reactions from t
 **Its volume** holds a directory per room and the room map:
 
 ```
-<root>/state.json              the rooms it made, their watches, and the chat side's keys
+<root>/state.json              the rooms it made, their watches and board items, and the chat side's keys
 <root>/rooms/<room>/token      made once, with the room
 <root>/rooms/<room>/daemon.sock
 ```
 
 A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-matrix` (a `subPath` of the daemon's volume). The daemon's mounts never change, so a room made while it runs needs no restart. A room can't change its token or plant a symlink there, and it can't see another room's directory. A missing directory fails the pod's start, so the daemon makes it before it starts the session. Tried on pilot on 2026-12-17 (podman 6.2.1, SELinux enforcing): a room at another MCS level read its token and connected, and couldn't write.
 
-**The lobby** takes `new [repo] [issue] [harness]`, `list`, `stop <room>` and `join <room>` (`grammar.py`). The repo is `homelab` when left out: `new 1224` or `new`. A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue. `join` invites the operator, and only the operator, back into a room of the map they left (homelab#4050); the session isn't touched. No model reads a command. Any other message is a question for [the lobby's agent](#the-lobbys-agent).
+**The lobby** takes `new [repo] [issue] [harness]`, `list`, `stop <room>`, `join <room>` and `auto [on|off]` ([the queue](#the-queue-of-session-items)) (`grammar.py`). The repo is `homelab` when left out: `new 1224` or `new`. A room is named `<repo name>-<issue>`, or `<repo name>-<n>` without an issue. `join` invites the operator, and only the operator, back into a room of the map they left (homelab#4050); the session isn't touched. No model reads a command. Any other message is a question for [the lobby's agent](#the-lobbys-agent).
 
 **A room** takes `!status`, `!mode [auto|manual|edits]`, `!queue <text>`, `!interrupt`, `!stop`, `resume`, `yes <id>` / `no <id> [reason]` and a question's numbers. Anything else goes to the session.
 
@@ -34,7 +34,7 @@ A room's pod mounts its own `rooms/<room>`, read-only, at `/rooms/<room>/agent-m
 
 - An approval, a question or a plan gets a five-letter ID and a message in the room. The first answer counts, and a later one gets a notice. Nothing is settled on a timeout.
 - A permission's answer that doesn't reach the channel leaves it open. A replayed request that was settled gets its answer again, not a new message.
-- A plan is allowed by the dialog's keys, read from the screen (`Yes, manually approve edits`), and denied through the hook with the operator's reason.
+- A plan is allowed by the dialog's keys, read from the screen (`Yes, manually approve edits`), and denied through the hook with the operator's reason. A session that was in auto mode before it planned is then put back in it with shift+tab, as `!mode auto` does (homelab#4872); if that doesn't work, a notice says so. The hooks' `permission_mode` tells the daemon which mode that was, so after a daemon restart it knows from the next turn on.
 - A turn's typing indicator runs from `UserPromptSubmit` to `Stop`. A turn that ends without a `reply` posts its last message.
 - `!mode` says the session's permission mode, read from the screen's last line. With a mode it presses shift+tab until the screen shows that one (homelab#4615). It sends no key while something is open in the room or the screen shows no mode, since shift+tab can answer a dialog. Plan mode is shown but can't be asked for: shift+tab doesn't reach it in a session started in auto.
 - `!interrupt` ends the running turn with the host's stop key (`room-session key <room> Escape`) and keeps the session (homelab#4608). No `Stop` hook comes for an interrupted turn, so the daemon ends the typing indicator itself. An approval open at that moment is denied, and a question or a plan is withdrawn. With no turn running it sends no key; when the daemon can't know (after its own restart, or an earlier interrupt) it does.
@@ -96,6 +96,28 @@ Each post of the board carries the field `id.prins.event` in its content: `{"kin
 - **An answer to a decision** is the board's to read, and stays out of the session: a number sent as a reply to a `decision` post or in its thread, and `answer <id> <number or text>` anywhere in the room. A bare number anywhere else answers the session's open question. When what a number replies to can't be read, a notice says so and nothing is answered.
 - **After a daemon restart** in the middle of a take, the rest of it goes to the main timeline.
 
+### The queue of session items
+
+With `--auto-slots <n>` the daemon makes rooms for the board's open `session` items by itself (homelab#4872). The default is 0, which changes nothing.
+
+- **What starts:** the newest item that had no room yet and whose issue has no room. Every 5 minutes the daemon reads the queue and starts one item at most. An item without an issue gets a homelab room.
+- **When nothing starts:** the queue's sessions have all `n` slots, four sessions are live, memory is under the floor, five of the queue's rooms wait for the operator, or the host says the factory is held or can't tell.
+- **Once each:** an item is started once, also over a daemon restart and when its room is gone. One whose repo isn't there is passed over, and the lobby says so. So it does for one whose session never started and whose room was forgotten.
+- **The prompt** goes to the session as soon as its channel is connected, from `user="queue"` and never as the operator's words. The daemon puts its own text before it: check that the item is still needed, do what can be done alone, never merge, take approvals from the operator only, and end by saying what is needed. The prompt is never in `state.json` or the journal; one that a restart lost is read from the board again.
+- **A slot is given up** 30 minutes after the turn ended, or an approval, question or plan was opened, with nothing from the operator since. It is two hours while the checks of a watched pull request run, and when the daemon can't know whether a turn runs (after its own restart, or an `!interrupt`). A turn that runs is never stopped.
+- **A message in the room** starts the session again with its context, as in Operations. It takes any of the four places, also over `n`. What was open when the session was stopped can't be settled by its ID any more, so the operator answers in words.
+- **A closed item:** its room no longer counts as waiting, and its session is stopped at the end of its turn, unless the operator writes there first. An item that was put off on the board counts as closed until it is back.
+- **`auto`** shows the queue, its rooms and why the last check started nothing. `auto off` stops new starts and leaves what runs alone; it holds until `auto on`, also over a restart. `list` marks the queue's rooms.
+
+The daemon holds no board token. It asks the host:
+
+| Call | Output |
+|---|---|
+| `room-session session-items` | the open `session` items that are not deferred and wait on no other, as a JSON list of `{"id", "created", "ticket": {"repo", "number"} or null, "summary", "prompt"}`. Other fields are dropped |
+| `room-session may-start` | exit 0 when an item may start, 4 when the factory is held, with why on stderr. Any other exit is "can't tell", and nothing starts |
+
+Each has 60 s, after which the daemon kills the call.
+
 ### Watched pull requests
 
 A session asks with the channel's `watch_pr` tool (`repo`, `number`) to be told when a pull request's CI finishes, or when it is merged or closed (homelab#4797). It needs no approval, as `reply` doesn't.
@@ -142,7 +164,7 @@ agent-matrix-daemon --state-dir /var/lib/agent-matrix --homeserver https://matri
   --user-id @pilot:matrix.example --operator @me:matrix.example --as-token-file /run/secrets/as-token
 ```
 
-`--board-bot @factory:matrix.example`, which is optional, makes [the Operations room](#the-operations-room) and names whose posts are heard there. The token comes from `--as-token-file` or `AGENT_MATRIX_AS_TOKEN`, which it removes from its environment once read. It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
+`--auto-slots 2` lets [the queue](#the-queue-of-session-items) take two of the live sessions. `--board-bot @factory:matrix.example`, which is optional, makes [the Operations room](#the-operations-room) and names whose posts are heard there. The token comes from `--as-token-file` or `AGENT_MATRIX_AS_TOKEN`, which it removes from its environment once read. It calls `room-session` (`--room-session`), so its container has `room-session`, podman's client and `CONTAINER_HOST` naming the libpod socket. SIGTERM ends it without stopping a session. homelab's `ucore/` holds its pod and Quadlet unit.
 
 ## The reader
 
@@ -202,10 +224,11 @@ Each frame is one JSON object on its own line, over the daemon's unix socket. A 
 | daemon → channel | `permission` (`request_id`, `behavior`) | settle a permission prompt |
 | daemon → channel | `notice` (`text`, `chat_id`) | the daemon's own message, into the session with `user="daemon"`: an event of a watched pull request |
 | daemon → channel | `board` (`text`, `chat_id`) | [the board's posts](#the-boards-posts), into the session with `user="board"`. For one that wakes it, `chat_id` is the post's message ID, and a `reply` with it is the take |
+| daemon → channel | `queue` (`text`, `chat_id`) | the board item the room was made for, into the session with `user="queue"` |
 | channel → daemon | `reply` (`text`, `chat_id`) | the session's answer |
 | channel → daemon | `watch_pr` (`id`, `repo`, `number`) → `watch_answer` (`id`, `ok`, `text`) | watch a pull request; `ok` is false when it isn't watched, and `text` is what the tool gives the session |
 | channel → daemon | `permission_request` (`request_id`, `tool_name`, `description`, `input_preview`, `replay`) | a prompt is waiting; `replay` when sent again after a reconnect |
-| hook → daemon | `event` (`event`, `session_id`, `source` or `last_assistant_message`) | a turn starts or ends, or the session starts |
+| hook → daemon | `event` (`event`, `session_id`, `mode`, `source` or `last_assistant_message`) | a turn starts or ends, or the session starts |
 | hook → daemon | `question` (`questions`) → `answer` (`answers`) | AskUserQuestion |
 | hook → daemon | `plan` (`plan`) → `verdict` (`behavior`, `message`) | ExitPlanMode |
 

@@ -236,3 +236,13 @@ async def test_its_own_tools_are_allowed_without_asking_the_room(
     assert n["params"] == {"request_id": "rrrrr", "behavior": "allow"}
     await asyncio.sleep(0.3)
     assert not [e for e in stub.events if e["type"] == "permission_request"]
+
+
+async def test_a_board_item_is_not_the_operators(start_channel: Any, stub: Stub) -> None:
+    client = await start_channel()
+    instructions = (await client.initialize())["result"]["instructions"]
+    assert 'user="queue"' in instructions and "approves nothing" in instructions
+    await stub.wait_for(lambda e: e["type"] == "connected" and e["role"] == "channel")
+    assert await stub.send_queue(ROOM, "the item", chat_id=ROOM)
+    note = await client.notification("notifications/claude/channel")
+    assert note["params"] == {"content": "the item", "meta": {"chat_id": ROOM, "user": "queue"}}

@@ -26,6 +26,9 @@ from agent_matrix.store import RoomRecord, Store, StoreError, Watch
         ("new claude", g.New("sometimeskind/homelab", None, "claude")),
         ("new o/1224", g.New("o/1224", None, "claude")),
         ("list", g.List()),
+        ("auto", g.Auto()),
+        ("Auto OFF", g.Auto(False)),
+        ("auto on", g.Auto(True)),
         ("stop homelab-12", g.Stop("homelab-12")),
         ("Join homelab-12", g.Join("homelab-12")),
     ],
@@ -39,7 +42,8 @@ def test_lobby_grammar(text: str, expected: g.LobbyCommand) -> None:
     ["", "hello", "new 1 2", "new 1224 homelab",
      "new a/b/c", "new homelab twelve", "new homelab agy 3", "stop ../x",
      "join", "join ../x", "join homelab-12 @eve:example.org",
-     "list all", "new homelab 1 2", "new ..", "new ../x", "new a/..", "new a/$(id)", "new a;b",
+     "list all", "auto maybe", "auto on now",
+     "new homelab 1 2", "new ..", "new ../x", "new a/..", "new a/$(id)", "new a;b",
      "new -a/b", "new https://x:y@h/a"],
 )  # fmt: skip
 def test_lobby_grammar_refuses(text: str) -> None:

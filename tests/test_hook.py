@@ -64,6 +64,10 @@ def ask(tool: str, tool_input: dict[str, Any]) -> dict[str, Any]:
             {"event": "UserPromptSubmit", "session_id": "s1"},
         ),
         (
+            {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "permission_mode": "auto"},
+            {"event": "UserPromptSubmit", "session_id": "s1", "mode": "auto"},
+        ),
+        (
             {"hook_event_name": "Stop", "session_id": "s1", "last_assistant_message": "Done."},
             {"event": "Stop", "session_id": "s1", "last_assistant_message": "Done."},
         ),

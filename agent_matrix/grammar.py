@@ -9,6 +9,7 @@ Lobby:
     list                            the rooms and their state
     stop <room>                     stop a room's session
     join <room>                     invite the operator back into a room they left
+    auto [on|off]                   show the queue of the board's session items, or switch it
 
 Room:
     !status                         what the daemon knows of the session
@@ -42,7 +43,8 @@ LOBBY_HELP = (
     "`homelab` if left out; harness `claude`)\n"
     "- `list`: the rooms\n"
     "- `stop <room>`: stop a room's session\n"
-    "- `join <room>`: get back into a room you left"
+    "- `join <room>`: get back into a room you left\n"
+    "- `auto [on|off]`: the queue that starts the board's session items, or switch it"
 )
 
 ROOM_HELP = (
@@ -87,7 +89,14 @@ class Join:
     room: str
 
 
-LobbyCommand = New | List | Stop | Join
+@dataclass(frozen=True)
+class Auto:
+    """Show the queue of session items, or switch its new starts on or off."""
+
+    on: bool | None = None
+
+
+LobbyCommand = New | List | Stop | Join | Auto
 
 
 def parse_lobby(text: str) -> LobbyCommand:
@@ -97,6 +106,10 @@ def parse_lobby(text: str) -> LobbyCommand:
     verb, args = words[0].lower(), words[1:]
     if verb == "list" and not args:
         return List()
+    if verb == "auto" and not args:
+        return Auto()
+    if verb == "auto" and len(args) == 1 and args[0].lower() in ("on", "off"):
+        return Auto(args[0].lower() == "on")
     if verb in ("stop", "join") and len(args) == 1:
         if not ROOM_RE.match(args[0]):
             raise GrammarError(f"`{args[0]}` is not a room name.")
