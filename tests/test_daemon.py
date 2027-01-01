@@ -8,7 +8,7 @@ import json
 import logging
 import stat
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1012,6 +1012,330 @@ async def test_interrupt_after_a_daemon_restart_sends_the_key(rig: Rig, clock: C
     await rig.daemon.room_message(ROOM, "!interrupt")
     assert ESCAPE in rig.host.calls
 
+
+# --- !queue -----------------------------------------------------------------------------------
+
+USAGE = "`!queue <text>` holds the text until the running turn ends, then sends it."
+
+
+async def in_a_turn(rig: Rig) -> Peer:
+    """A room whose session is in a turn; gives its channel."""
+    await rig.new()
+    channel = await rig.channel()
+    await start_turn(rig)
+    return channel
+
+
+async def end_turn(rig: Rig, last: str = "") -> None:
+    hook = await rig.hook({"type": "event", "event": "Stop", "session_id": "s",
+                           "last_assistant_message": last})  # fmt: skip
+    hook.close()
+
+
+async def nothing_sent(rig: Rig, channel: Peer) -> None:
+    """Nothing came on the channel: what comes next is the plain message sent now."""
+    await rig.daemon.room_message(ROOM, "a plain one")
+    assert (await channel.recv())["text"] == "a plain one"
+
+
+async def test_queue_holds_through_the_turn_and_sends_after_it(rig: Rig, clock: Clock) -> None:
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue then the tests")
+    assert rig.chat.last().notice and rig.chat.last().text == "Held until the turn ends."
+    await nothing_sent(rig, channel)  # and a plain message still goes in mid-turn
+    clock.now += 100
+    await end_turn(rig)
+    assert await channel.recv() == {"type": "message", "text": "then the tests", "chat_id": ROOM}
+    assert rig.store.rooms[ROOM].last_message == clock.now
+    await end_turn(rig)
+    await nothing_sent(rig, channel)  # it went once
+
+
+async def test_queue_sends_at_once_without_a_turn(rig: Rig) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    said = len(rig.chat.said)
+    await rig.daemon.room_message(ROOM, "!queue now then", thread="$root")
+    assert (await channel.recv())["text"] == "now then"
+    assert rig.daemon.rooms[ROOM].thread == "$root"
+    assert len(rig.chat.said) == said  # as for a plain message, no notice
+
+
+async def test_queue_sends_at_once_when_the_daemon_cant_know(rig: Rig, clock: Clock) -> None:
+    await in_a_turn(rig)
+    await restart(rig, clock, operations=False)
+    channel = await rig.channel()
+    assert rig.daemon.rooms[ROOM].in_turn is None
+    await rig.daemon.room_message(ROOM, "!queue after a restart")
+    assert (await channel.recv())["text"] == "after a restart"
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert rig.daemon.rooms[ROOM].in_turn is None
+    await rig.daemon.room_message(ROOM, "!queue after an interrupt")
+    assert (await channel.recv())["text"] == "after an interrupt"
+    await rig.daemon.close()
+
+
+async def test_queue_starts_the_standing_session_as_a_plain_message_does(ops: Rig) -> None:
+    await ops.daemon.room_message(OPERATIONS, "!queue what broke?")
+    channel = await ops.channel(OPERATIONS)
+    assert (await channel.recv())["text"] == "what broke?"
+
+
+@pytest.mark.parametrize("turn", [True, False])
+async def test_queue_without_text_says_how_it_is_used(rig: Rig, turn: bool) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    if turn:
+        await start_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue  ")
+    assert rig.chat.last().notice and rig.chat.last().text == f"{USAGE} Nothing was held."
+    assert rig.daemon.rooms[ROOM].held == []
+    await nothing_sent(rig, channel)
+
+
+async def test_several_held_messages_go_in_order_as_one(rig: Rig) -> None:
+    channel = await in_a_turn(rig)
+    for text in ("first", "yes abcde", "third"):
+        await rig.daemon.room_message(ROOM, f"!queue {text}")
+    assert rig.chat.last().text.endswith("3 messages are held, and go as one.")
+    await end_turn(rig)
+    assert (await channel.recv())["text"] == "first\n\nyes abcde\n\nthird"
+    await nothing_sent(rig, channel)
+
+
+async def test_held_text_moves_the_thread_when_it_is_sent(rig: Rig) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    await rig.daemon.room_message(ROOM, "start", thread="$one")
+    await start_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue next", thread="$two")
+    await rig.daemon.room_message(ROOM, "!queue and then", thread="$three")
+    assert all(s.thread is None for s in rig.chat.said)  # the notices
+    assert (await channel.recv())["text"] == "start"
+    # The ended turn's last message is posted in its own thread, before the held text goes.
+    await end_turn(rig, "done with that")
+    assert (await channel.recv())["text"] == "next\n\nand then"
+    assert rig.chat.last().text == "done with that" and rig.chat.last().thread == "$one"
+    await channel.send({"type": "reply", "text": "on it", "chat_id": ROOM})
+    assert (await rig.chat.wait(lambda s: s.text == "on it")).thread == "$three"
+
+
+@pytest.mark.parametrize("new_turn", [False, True])
+async def test_queue_while_the_ended_turns_last_message_is_posted(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, new_turn: bool
+) -> None:
+    """Matrix is slow: what is queued meanwhile goes behind what is held, and a turn that starts
+    meanwhile is waited for too."""
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue first")
+    say, posting, posted = rig.chat.say, asyncio.Event(), asyncio.Event()
+
+    async def slow(
+        room: str, text: str, *, notice: bool = False, thread: str | None = None
+    ) -> str | None:
+        if text == "done":
+            posting.set()
+            await posted.wait()
+        return await say(room, text, notice=notice, thread=thread)
+
+    monkeypatch.setattr(rig.chat, "say", slow)
+    await end_turn(rig, "done")
+    await asyncio.wait_for(posting.wait(), 5)
+    await rig.daemon.room_message(ROOM, "!queue second")
+    if new_turn:
+        rig.chat.typing_log.clear()
+        await start_turn(rig)
+    posted.set()
+    await rig.chat.wait(lambda s: s.text == "done")
+    if new_turn:
+        await nothing_sent(rig, channel)
+        await end_turn(rig)
+    assert (await channel.recv())["text"] == "first\n\nsecond"
+
+
+async def test_interrupt_sends_what_is_held(rig: Rig) -> None:
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue first", thread="$root")
+    await rig.daemon.room_message(ROOM, "!queue second", thread="$root")
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert ESCAPE in rig.host.calls
+    assert (await channel.recv())["text"] == "first\n\nsecond"
+    assert rig.daemon.rooms[ROOM].thread == "$root"
+    assert rig.chat.last().text == "Interrupted. What was held is sent."
+
+
+def during_interrupt(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, happens: Callable[[], Awaitable[None]]
+) -> None:
+    """Have something happen while `!interrupt` waits for the host's stop key."""
+    press = rig.host.keys
+
+    async def keys(room: str, *keys: str) -> None:
+        await press(room, *keys)
+        await happens()
+
+    monkeypatch.setattr(rig.host, "keys", keys)
+
+
+async def test_interrupt_while_the_turns_own_stop_sends_what_is_held(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue later")
+    sent: list[str] = []
+
+    async def stop() -> None:
+        await end_turn(rig)
+        sent.append((await channel.recv())["text"])
+
+    during_interrupt(rig, monkeypatch, stop)
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert sent == ["later"]
+    assert rig.chat.last().text == "Interrupted. What was held is sent."
+    await nothing_sent(rig, channel)  # it went once
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_interrupt_while_a_new_turn_starts(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, held: bool
+) -> None:
+    channel = await in_a_turn(rig)
+    if held:
+        await rig.daemon.room_message(ROOM, "!queue later")
+    rig.chat.typing_log.clear()
+    during_interrupt(rig, monkeypatch, lambda: start_turn(rig))
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    still = " What was held is still held, and goes when the running turn ends."
+    assert rig.chat.last().text == "Interrupted." + (still if held else "")
+    await nothing_sent(rig, channel)
+    await end_turn(rig)
+    if held:
+        assert (await channel.recv())["text"] == "later"
+    await nothing_sent(rig, channel)
+
+
+async def test_interrupt_while_the_session_is_stopped(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue later")
+    during_interrupt(rig, monkeypatch, lambda: rig.daemon.lobby(f"stop {ROOM}"))
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    stopped, interrupted = [s.text for s in rig.chat.said if s.room == ROOM][-2:]
+    assert stopped.endswith("Your held message was not sent.")
+    assert interrupted == "Interrupted."  # nothing waits for a message
+
+
+async def test_an_interrupt_that_fails_keeps_it_held(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue later")
+
+    async def fail(room: str, *keys: str) -> None:
+        raise HostError("podman exec: gone")
+
+    monkeypatch.setattr(rig.host, "keys", fail)
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    await nothing_sent(rig, channel)
+    await end_turn(rig)
+    assert (await channel.recv())["text"] == "later"
+
+
+@pytest.mark.parametrize("how", ["!stop", "idle", "death"])
+async def test_a_session_that_ends_drops_what_is_held(rig: Rig, clock: Clock, how: str) -> None:
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue first")
+    if how == "!stop":
+        await rig.daemon.room_message(ROOM, "!queue second")
+        await rig.daemon.room_message(ROOM, "!stop")
+    elif how == "idle":
+        clock.now += 25 * 3600
+        await rig.daemon.reconcile()
+    else:
+        rig.host.running[ROOM] = False
+        channel.close()
+    said = await rig.chat.wait(lambda s: "not sent" in s.text)
+    lost = "Your 2 held messages were" if how == "!stop" else "Your held message was"
+    assert said.notice and said.text.endswith(f"`resume` starts it again. {lost} not sent.")
+    # The next session gets nothing of it.
+    await rig.daemon.room_message(ROOM, "resume")
+    await rig.chat.wait(lambda s: s.text == "The session is ready.")
+    channel = await rig.channel()
+    await end_turn(rig)
+    await nothing_sent(rig, channel)
+
+
+async def test_a_send_that_fails_at_the_turns_end_is_said(rig: Rig) -> None:
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue later")
+    channel.close()
+    async with asyncio.timeout(5):
+        while rig.daemon.rooms[ROOM].channel is not None:
+            await asyncio.sleep(0.01)
+    await end_turn(rig)
+    said = await rig.chat.wait(lambda s: "not sent" in s.text)
+    assert said.notice
+    assert said.text == "The session isn't connected. Your held message was not sent."
+    channel = await rig.channel()
+    await end_turn(rig)
+    await nothing_sent(rig, channel)
+
+
+async def test_a_daemon_that_stops_says_what_it_held(rig: Rig) -> None:
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue later")
+    await rig.daemon.close()
+    said = rig.chat.last()
+    assert said.notice
+    assert said.text == "The daemon is stopping. Your held message was not sent."
+    channel.close()
+
+
+async def test_status_counts_what_is_held(rig: Rig) -> None:
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!status")
+    assert "Held" not in rig.chat.last().text
+    for text, count in (("first", "1 message."), ("second", "2 messages.")):
+        await rig.daemon.room_message(ROOM, f"!queue {text}")
+        await rig.daemon.room_message(ROOM, "!status")
+        assert rig.chat.last().text.endswith(f"Held until the turn ends: {count}")
+    await end_turn(rig)
+    assert (await channel.recv())["text"] == "first\n\nsecond"
+    await rig.daemon.room_message(ROOM, "!status")
+    assert "Held" not in rig.chat.last().text
+
+
+async def test_held_text_reaches_neither_the_log_nor_the_state(
+    rig: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    secret = "the plumber comes"
+
+    def nowhere() -> None:
+        assert secret not in caplog.text
+        rig.store.save()
+        assert secret not in rig.store.state_file.read_text()
+
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, f"!queue {secret} on one day")
+    nowhere()
+    await end_turn(rig)
+    assert secret in (await channel.recv())["text"]
+    nowhere()
+    rig.chat.typing_log.clear()
+    await start_turn(rig)
+    await rig.daemon.room_message(ROOM, f"!queue {secret} on another")
+    await rig.daemon.room_message(ROOM, "!stop")
+    assert rig.chat.last().text.endswith("Your held message was not sent.")
+    nowhere()
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines.count(f"room {ROOM}: message held until the turn ends (1 held)") == 2
+    assert lines.count(f"room {ROOM}: 1 held message(s) sent") == 1
+    assert lines.count(f"room {ROOM}: 1 held message(s) not sent") == 1
+
+
+# --- the mode, and the session's end ----------------------------------------------------------
 
 FOOTERS = {
     "auto": "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents · /plan to plan first",

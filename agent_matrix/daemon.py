@@ -24,6 +24,8 @@ What the core decides:
 - The session's replies go in the thread of the operator's latest message to it, until one
   comes in the main timeline. Approvals, questions, plans and notices stay in the main
   timeline. The session is told nothing of threads.
+- A message reaches the session at once, in the middle of a turn too. With `!queue` it is held, in
+  memory only, until the running turn ends.
 - A session that dies is noticed (its channel goes and the host says it isn't alive), and
   `resume` starts it again. One with no message for the idle limit is stopped.
 - A session can ask for a pull request to be watched. While it runs, the host reads each one's
@@ -160,6 +162,11 @@ class Room:
     # for the main timeline. Kept in memory only: after a restart, replies go to the main
     # timeline until the next message.
     thread: str | None = None
+    # What `!queue` holds until the running turn ends, each text with its thread. In memory only,
+    # as all message text.
+    held: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
+    # How often what was held went to the session.
+    held_sent: int = 0
     # The session has started and its watches weren't checked since.
     watches_due: bool = False
     # Held while the room's watches are checked, so two checks never tell one event twice.
@@ -292,6 +299,8 @@ class Daemon:
             async with asyncio.timeout(CLOSE_WAIT):
                 for room in self.rooms.values():
                     await self._undelivered(room, "The daemon is stopping.")
+                    if lost := self._drop_held(room):
+                        await self._notice(room.name, f"The daemon is stopping. {lost}")
         for room in self.rooms.values():
             await self._unlisten(room)
 
@@ -367,6 +376,9 @@ class Daemon:
                 return
             case grammar.Mode(want=want):
                 await self._mode(room, want)
+                return
+            case grammar.Queue(text=queued):
+                await self._queue(room, queued, thread)
                 return
             case grammar.Interrupt():
                 await self._interrupt(room)
@@ -629,6 +641,8 @@ class Daemon:
         if room.pending:
             text += " Open: " + ", ".join(f"{p.kind} `{p.id}`" for p in room.pending.values())
             text += "."
+        if n := len(room.held):
+            text += f" Held until the turn ends: {n} message{'' if n == 1 else 's'}."
         if watches := self.store.watches.get(room.name):
             text += f" Watching: {self._refs(watches)}."
         return text
@@ -743,6 +757,8 @@ class Daemon:
         # What the interrupted turn waits for. A turn that starts meanwhile keeps its own.
         waiting = list(room.pending.values())
         before, room.in_turn = room.in_turn, None
+        # The turn's own `Stop` can still come, and then sends what is held before this does.
+        held_sent = room.held_sent
         try:
             await self.host.keys(room.name, "Escape")
         except HostError as e:
@@ -767,7 +783,15 @@ class Daemon:
                     p.writer.close()
         if room.in_turn is None:
             await self._typing(room.name, False)  # no Stop hook comes for an interrupted turn
-        await self._notice(room.name, "Interrupted. The session waits for your next message.")
+        await self._send_held(room)
+        text = "Interrupted."
+        if room.held_sent != held_sent:
+            text += " What was held is sent."
+        elif room.state == "running" and room.held:
+            text += " What was held is still held, and goes when the running turn ends."
+        elif room.state == "running" and not room.in_turn:
+            text += " The session waits for your next message."
+        await self._notice(room.name, text)
 
     async def _stop_session(
         self, room: Room, why: str, cause: Literal["stop", "!stop", "idle"]
@@ -795,9 +819,12 @@ class Daemon:
         if room.channel is not None:
             room.channel.close()
             room.channel = None
-        if room.in_turn:
+        # Before anything is awaited: a `!queue` from here on finds no turn to wait for.
+        in_turn, room.in_turn = room.in_turn, False
+        if lost := self._drop_held(room):
+            text += f" {lost}"
+        if in_turn:
             await self._typing(room.name, False)
-        room.in_turn = False
         await self._notice(room.name, text)
 
     async def _check_death(self, room: Room) -> None:
@@ -931,6 +958,58 @@ class Daemon:
         room.record.last_message = self.clock()
         self.store.touch(room.name, room.record.last_message)
         return True
+
+    async def _queue(self, room: Room, text: str, thread: str | None) -> None:
+        """Hold a message until the running turn ends. With no turn running, or when the daemon
+        can't know, it goes as a plain message does."""
+        if not text:
+            await self._notice(
+                room.name,
+                "`!queue <text>` holds the text until the running turn ends, then sends it. "
+                "Nothing was held.",
+            )
+            return
+        # With messages still held, the turn has just ended and they are about to go: this one
+        # goes with them, not before them.
+        if not room.in_turn and not room.held:
+            await self._to_session(room, text, thread)
+            return
+        room.held.append((text, thread))
+        n = len(room.held)
+        log.info("room %s: message held until the turn ends (%d held)", room.name, n)
+        more = f" {n} messages are held, and go as one." if n > 1 else ""
+        await self._notice(room.name, f"Held until the turn ends.{more}")
+
+    async def _send_held(self, room: Room) -> None:
+        """Send what is held as one message, now that the turn has ended, and count it in
+        `held_sent`. It stays held when another turn runs already. A session that is being stopped
+        gets nothing: its end drops what is held."""
+        if not room.held or room.in_turn or room.state != "running":
+            return
+        channel = room.channel
+        text, thread = "\n\n".join(t for t, _ in room.held), room.held[-1][1]
+        if channel is None:
+            await self._notice(room.name, f"The session isn't connected. {self._drop_held(room)}")
+            return
+        # Taken before the send: what is queued while it runs is not part of it.
+        held, room.held = room.held, []
+        if not await self._send_message(room, channel, text, thread):
+            lost = self._not_sent(room, len(held))
+            await self._notice(room.name, f"The session's channel dropped. {lost}")
+            return
+        room.held_sent += 1
+        log.info("room %s: %d held message(s) sent", room.name, len(held))
+
+    def _drop_held(self, room: Room) -> str:
+        """Drop what is held. Gives what to tell the room, or nothing when nothing was held."""
+        n = len(room.held)
+        room.held.clear()
+        return self._not_sent(room, n) if n else ""
+
+    @staticmethod
+    def _not_sent(room: Room, n: int) -> str:
+        log.info("room %s: %d held message(s) not sent", room.name, n)
+        return f"Your {'held message was' if n == 1 else f'{n} held messages were'} not sent."
 
     async def _deliver(self, room: Room) -> None:
         """Hand the standing room's session the messages that wait for it, in order, starting it
@@ -1272,12 +1351,14 @@ class Daemon:
                 await self._typing(room.name, True)
             case "Stop":
                 room.in_turn = False
+                thread = room.thread  # the ended turn's: a message sent from here on can move it
                 await self._typing(room.name, False)
                 last = frame.get("last_assistant_message")
                 if not room.replied and isinstance(last, str) and last.strip():
                     room.record.last_message = self.clock()
                     self.store.touch(room.name, room.record.last_message)
-                    await self._say(room.name, last, thread=room.thread)
+                    await self._say(room.name, last, thread=thread)
+                await self._send_held(room)
             case "SessionStart":
                 source = frame.get("source")
                 if source in ("compact", "clear"):
