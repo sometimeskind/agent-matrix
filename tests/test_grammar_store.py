@@ -52,6 +52,10 @@ def test_lobby_grammar_refuses(text: str) -> None:
     [
         ("!status", g.Status()),
         (" !STOP ", g.StopRoom()),
+        ("!queue then the tests", g.Queue("then the tests")),
+        (" !Queue\nYes abcde\n\n2 ", g.Queue("Yes abcde\n\n2")),
+        ("!queue ", g.Queue("")),
+        ("!queued up", g.Text("!queued up")),
         ("resume", g.Resume()),
         ("yes abcde", g.Settle("abcde", True)),
         ("No ABCDE too risky, use git mv", g.Settle("abcde", False, "too risky, use git mv")),
@@ -65,6 +69,11 @@ def test_lobby_grammar_refuses(text: str) -> None:
 )
 def test_room_grammar(text: str, expected: g.RoomCommand) -> None:
     assert g.parse_room(text) == expected
+
+
+def test_the_rooms_help_names_every_command() -> None:
+    for command in ("!status", "!mode", "!queue <text>", "!interrupt", "!stop", "resume"):
+        assert f"`{command}" in g.ROOM_HELP
 
 
 def test_room_names_fit_room_session() -> None:
