@@ -2643,6 +2643,34 @@ async def test_the_newest_item_starts_first_and_gets_its_prompt(
     assert (await auto.chat.wait(lambda s: s.text == "on it")).thread is None
 
 
+async def test_the_prompt_comes_with_what_an_unattended_session_must_know(auto: Rig) -> None:
+    auto.host.items = [item(3)]
+    await auto.daemon.check_queue()
+    text = auto.daemon.rooms["homelab-103"].prompt or ""
+    assert "`item0003` on sometimeskind/homelab#103" in text and text.endswith("the prompt of 3")
+    assert "never merge" in text and "Only the operator approves" in text
+    assert "a step that only the operator can do goes on the board" in text.lower()
+    assert "create_item" in text and "Say it in the room as well" in text
+
+
+async def test_a_new_for_the_issue_during_the_checks_loses_no_item(auto: Rig) -> None:
+    check_repo, typed = auto.host.check_repo, False
+
+    async def new_meanwhile(repo: str) -> None:
+        nonlocal typed
+        if not typed:
+            typed = True
+            await auto.new("new homelab 103")
+        await check_repo(repo)
+
+    auto.host.check_repo = new_meanwhile
+    await auto.daemon.check_queue()
+    assert list(auto.daemon.rooms) == ["homelab-103"] and not queue_rooms(auto)
+    assert not auto.store.started
+    await auto.daemon.lobby("stop homelab-103")
+    await start_item(auto, "homelab-103")
+
+
 async def test_without_slots_the_queue_is_left_alone(rig: Rig) -> None:
     rig.host.items = [item(1)]
     await rig.daemon.check_queue()
