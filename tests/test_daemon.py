@@ -8,7 +8,7 @@ import json
 import logging
 import stat
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -1162,6 +1162,68 @@ async def test_interrupt_sends_what_is_held(rig: Rig) -> None:
     assert (await channel.recv())["text"] == "first\n\nsecond"
     assert rig.daemon.rooms[ROOM].thread == "$root"
     assert rig.chat.last().text == "Interrupted. What was held is sent."
+
+
+def during_interrupt(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, happens: Callable[[], Awaitable[None]]
+) -> None:
+    """Have something happen while `!interrupt` waits for the host's stop key."""
+    press = rig.host.keys
+
+    async def keys(room: str, *keys: str) -> None:
+        await press(room, *keys)
+        await happens()
+
+    monkeypatch.setattr(rig.host, "keys", keys)
+
+
+async def test_interrupt_while_the_turns_own_stop_sends_what_is_held(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    channel = await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue later")
+    sent: list[str] = []
+
+    async def stop() -> None:
+        await end_turn(rig)
+        sent.append((await channel.recv())["text"])
+
+    during_interrupt(rig, monkeypatch, stop)
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    assert sent == ["later"]
+    assert rig.chat.last().text == "Interrupted. What was held is sent."
+    await nothing_sent(rig, channel)  # it went once
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_interrupt_while_a_new_turn_starts(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, held: bool
+) -> None:
+    channel = await in_a_turn(rig)
+    if held:
+        await rig.daemon.room_message(ROOM, "!queue later")
+    rig.chat.typing_log.clear()
+    during_interrupt(rig, monkeypatch, lambda: start_turn(rig))
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    still = " What was held is still held, and goes when the running turn ends."
+    assert rig.chat.last().text == "Interrupted." + (still if held else "")
+    await nothing_sent(rig, channel)
+    await end_turn(rig)
+    if held:
+        assert (await channel.recv())["text"] == "later"
+    await nothing_sent(rig, channel)
+
+
+async def test_interrupt_while_the_session_is_stopped(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await in_a_turn(rig)
+    await rig.daemon.room_message(ROOM, "!queue later")
+    during_interrupt(rig, monkeypatch, lambda: rig.daemon.lobby(f"stop {ROOM}"))
+    await rig.daemon.room_message(ROOM, "!interrupt")
+    stopped, interrupted = [s.text for s in rig.chat.said if s.room == ROOM][-2:]
+    assert stopped.endswith("Your held message was not sent.")
+    assert interrupted == "Interrupted."  # nothing waits for a message
 
 
 async def test_an_interrupt_that_fails_keeps_it_held(
