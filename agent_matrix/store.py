@@ -1,6 +1,7 @@
 """The daemon's volume: a directory per room, and the room map.
 
-    <root>/state.json           the rooms the daemon made, their watches and the chat side's keys
+    <root>/state.json           the rooms the daemon made, their watches and board items, and the
+                                chat side's keys
     <root>/rooms/<room>/token   the room's token, made once with the room
     <root>/rooms/<room>/daemon.sock
 
@@ -56,12 +57,27 @@ class Watch:
 
 
 @dataclass
+class Auto:
+    """The board item that the daemon made a room for."""
+
+    item: str
+    # The item's prompt reached the session.
+    prompted: bool = False
+
+
+@dataclass
 class Store:
     root: Path
     rooms: dict[str, RoomRecord] = field(default_factory=dict[str, RoomRecord])
     # Each room's watches, by its name. In state.json they are beside the rooms, not in them: a
     # daemon from before them reads the file too, and fails on a room's key it doesn't know.
     watches: dict[str, list[Watch]] = field(default_factory=dict[str, list[Watch]])
+    # The rooms made for a board item, by name; beside the rooms for the same reason.
+    autos: dict[str, Auto] = field(default_factory=dict[str, Auto])
+    # Every item that was started or given up, kept when its room is gone: each is started once.
+    started: list[str] = field(default_factory=list[str])
+    # The operator switched the queue off.
+    auto_off: bool = False
     # The chat side's own keys (the lobby's and the Space's Matrix IDs, a room's Matrix ID).
     meta: dict[str, str] = field(default_factory=dict[str, str])
 
@@ -90,6 +106,9 @@ class Store:
             store.watches = {
                 n: [Watch(**w) for w in ws] for n, ws in data.get("watches", {}).items()
             }
+            store.autos = {n: Auto(**a) for n, a in data.get("autos", {}).items()}
+            store.started = list(data.get("started", []))
+            store.auto_off = data.get("auto_off", False)
             store.meta = dict(data.get("meta", {}))
         return store
 
@@ -98,6 +117,9 @@ class Store:
             "version": STATE_VERSION,
             "rooms": {n: asdict(r) for n, r in sorted(self.rooms.items())},
             "watches": {n: [asdict(w) for w in ws] for n, ws in sorted(self.watches.items()) if ws},
+            "autos": {n: asdict(a) for n, a in sorted(self.autos.items())},
+            "started": self.started,
+            "auto_off": self.auto_off,
             "meta": dict(sorted(self.meta.items())),
         }
         tmp = self.state_file.with_suffix(".tmp")
@@ -125,6 +147,7 @@ class Store:
     def forget(self, room: str) -> None:
         self.rooms.pop(room, None)
         self.watches.pop(room, None)
+        self.autos.pop(room, None)
         for key in [k for k in self.meta if k.startswith(f"room:{room}:")]:
             del self.meta[key]
         shutil.rmtree(self.room_dir(room), ignore_errors=True)

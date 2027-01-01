@@ -55,6 +55,7 @@ async def serve(args: argparse.Namespace) -> None:
         max_live=args.max_live,
         memory_floor_mb=args.memory_floor_mb,
         idle_limit=args.idle_hours * 3600,
+        auto_slots=args.auto_slots,
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -68,6 +69,7 @@ async def serve(args: argparse.Namespace) -> None:
             loop.create_task(chat.sync_forever(daemon)),
             loop.create_task(daemon.run()),
             loop.create_task(daemon.watch()),
+            loop.create_task(daemon.queue()),
             loop.create_task(stop.wait()),
         ]
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -95,6 +97,8 @@ def main() -> None:
     p.add_argument("--max-live", type=int, default=MAX_LIVE)
     p.add_argument("--memory-floor-mb", type=int, default=MEMORY_FLOOR_MB)
     p.add_argument("--idle-hours", type=float, default=IDLE_LIMIT / 3600)
+    p.add_argument("--auto-slots", type=int, default=0,
+                   help="live sessions the board's session items may take (0: none)")  # fmt: skip
     p.add_argument("--debug", action="store_true")
     args = p.parse_args()
     logging.basicConfig(
