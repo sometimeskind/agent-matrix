@@ -2651,6 +2651,8 @@ async def test_the_prompt_comes_with_what_an_unattended_session_must_know(auto: 
     assert "never merge" in text and "Only the operator approves" in text
     assert "a step that only the operator can do goes on the board" in text.lower()
     assert "create_item" in text and "Say it in the room as well" in text
+    assert "must not become a command the operator pastes" in text
+    assert "`Unchecked command:`" in text and "holds no command of yours" in text
 
 
 async def test_a_new_for_the_issue_during_the_checks_loses_no_item(auto: Rig) -> None:
