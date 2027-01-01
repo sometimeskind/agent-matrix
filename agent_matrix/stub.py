@@ -177,6 +177,9 @@ class Stub:
     async def send_notice(self, room: str, text: str, chat_id: str = "room") -> bool:
         return await self._to_channel(room, {"type": "notice", "text": text, "chat_id": chat_id})
 
+    async def send_board(self, room: str, text: str, chat_id: str = "room") -> bool:
+        return await self._to_channel(room, {"type": "board", "text": text, "chat_id": chat_id})
+
     async def permission(self, room: str, request_id: str, behavior: str) -> bool:
         frame = {"type": "permission", "request_id": request_id, "behavior": behavior}
         return await self._to_channel(room, frame)

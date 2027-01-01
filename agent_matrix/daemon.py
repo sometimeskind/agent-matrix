@@ -37,6 +37,11 @@ What the core decides:
 - One room may be standing, Operations: made once at start and never forgotten, outside the
   live-session limit (the memory floor and the idle limit hold). A message to its stopped session
   starts it and is delivered once it is up, or the room says why it wasn't.
+- The board posts events in the standing room (`agent_matrix.board`). An incident's start and a
+  tripwire or incident pause wake its session, between turns, and the session's take goes in the
+  event's thread as a notice. The session gets every other post just before the operator's next
+  message, read back from Matrix. Posts reach it as information and settle nothing. The
+  operator's answer to a decision is the board's to read, and stays out of the session.
 
 Each thing the core does to a room is one INFO line, naming the room and the cause, so a room's
 history can be read in the journal. No line holds message text: rooms are personal data.
@@ -53,11 +58,12 @@ import re
 import secrets
 import string
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from agent_matrix import grammar
+from agent_matrix.board import DECISION, BoardPost, Missed, news_text, wake_text
 from agent_matrix.host import HostError, RepoNotFound, SessionHost
 from agent_matrix.protocol import MAX_FRAME, VERSION, Frame, ProtocolError, decode, encode
 from agent_matrix.store import RoomRecord, Store, StoreError, Watch
@@ -74,6 +80,8 @@ IDLE_LIMIT = 24 * 3600.0
 DEATH_GRACE = 15.0  # the channel reconnects in about 6 s after a daemon restart
 CONNECT_WAIT = 60.0  # for a started session's channel, before a waiting message is given up
 CLOSE_WAIT = 5.0  # for the notices that a daemon that stops still sends
+READ_WAIT = 20.0  # for the board's posts from Matrix, before a message goes on without them
+TURN_WAIT = 10.0  # for the turn that what was sent starts, before a waking post goes
 PLAN_DIALOG_WAIT = 20.0
 KEEP_SETTLED = 100
 MAX_WATCHES = 5  # pull requests, in one room
@@ -128,6 +136,21 @@ class Chat(Protocol):
         are in it already."""
         ...
 
+    async def missed(self, skip: frozenset[str]) -> Missed:
+        """The board's posts in the standing room that the session hasn't been told of, up to now.
+        Those in `skip` wait for the session by themselves and are left alone."""
+        ...
+
+    def handed_over(self, ids: Sequence[str], mark: str | None = None) -> None:
+        """Remember that the session was told of these posts: a waking one by itself, or what
+        `missed` gave, with its mark."""
+        ...
+
+    async def board_post(self, message_id: str) -> BoardPost | None:
+        """The board's post that a message in the standing room is, None when it isn't one. Raises
+        when it can't be read."""
+        ...
+
 
 Kind = Literal["permission", "question", "plan"]
 State = Literal["starting", "running", "stopping", "stopped"]
@@ -141,6 +164,15 @@ class Pending:
     # The hook's connection, which waits for the answer (a question or a plan).
     writer: asyncio.StreamWriter | None = None
     message_id: str | None = None
+
+
+@dataclass
+class Wake:
+    """The board's post the session was woken for, until the turn it starts ends."""
+
+    post: BoardPost
+    begun: bool = False  # a turn has started since
+    alone: bool = True  # the operator has sent the session nothing since
 
 
 @dataclass
@@ -175,6 +207,17 @@ class Room:
     # session to be up, and the task that hands them over. In memory only, as all message text.
     waiting: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
     delivery: asyncio.Task[Any] | None = None
+    # The standing room only: the board's waking posts that wait for the session to be up and
+    # between turns, and the task that hands them over. In memory only: one that is lost comes
+    # with the missed posts.
+    wakes: list[BoardPost] = field(default_factory=list[BoardPost])
+    waking: asyncio.Task[Any] | None = None
+    wake: Wake | None = None
+    # Until when a turn is expected from what was sent to a session that was in none.
+    turn_due: float | None = None
+    # Held while the standing session is sent something, so a missed post goes once and a waking
+    # one doesn't come between the missed posts and the operator's message.
+    sending: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     @property
     def name(self) -> str:
@@ -193,6 +236,20 @@ class Room:
     def listener(self) -> asyncio.StreamWriter | None:
         """The channel of a session that runs; None when nothing would hear the daemon."""
         return self.channel if self.state == "running" else None
+
+    def busy(self) -> bool:
+        """Whether the session is in a turn, or about to be. False when the daemon can't know."""
+        due = self.turn_due is not None and time.monotonic() < self.turn_due
+        return self.in_turn is True or due
+
+    def route(self, chat_id: Any = None) -> tuple[str | None, bool]:
+        """Where what the session says goes: the thread, and whether as a notice. Its take on a
+        waking post goes in the post's thread as a notice: what names the post's chat_id, and
+        anything in a turn that only the post started."""
+        wake = self.wake
+        if wake is not None and (chat_id == wake.post.id or (wake.begun and wake.alone)):
+            return wake.post.root, True
+        return self.thread, False
 
     def settle(self, pending_id: str, how: str) -> None:
         p = self.pending.pop(pending_id, None)
@@ -224,6 +281,7 @@ class Daemon:
         idle_limit: float = IDLE_LIMIT,
         death_grace: float = DEATH_GRACE,
         connect_wait: float = CONNECT_WAIT,
+        turn_wait: float = TURN_WAIT,
         plan_dialog_wait: float = PLAN_DIALOG_WAIT,
         mode_wait: float = MODE_WAIT,
         clock: Callable[[], float] = time.time,
@@ -238,6 +296,7 @@ class Daemon:
         self.idle_limit = idle_limit
         self.death_grace = death_grace
         self.connect_wait = connect_wait
+        self.turn_wait = turn_wait
         self.plan_dialog_wait = plan_dialog_wait
         self.mode_wait = mode_wait
         self.clock = clock
@@ -361,13 +420,18 @@ class Daemon:
             return
         await self._command(cmd)
 
-    async def room_message(self, name: str, text: str, thread: str | None = None) -> None:
+    async def room_message(
+        self, name: str, text: str, thread: str | None = None, reply_to: str | None = None
+    ) -> None:
         """A message from the operator in a room; `thread` is the thread it was written in, None
-        for the main timeline. Only a message passed on to the session moves its replies there:
-        a command, `yes <id>` or a question's numbers work from anywhere and move nothing."""
+        for the main timeline, and `reply_to` the message it replies to. Only a message passed on
+        to the session moves its replies there: a command, `yes <id>` or a question's numbers work
+        from anywhere and move nothing."""
         room = self.rooms.get(name)
         if room is None:
             log.warning("message for unknown room %s", name)
+            return
+        if room.standing and await self._for_the_board(room, text, thread, reply_to):
             return
         cmd = grammar.parse_room(text)
         match cmd:
@@ -404,6 +468,17 @@ class Daemon:
             case grammar.Text():
                 pass
         await self._to_session(room, text, thread)
+
+    def board_post(self, name: str, post: BoardPost) -> None:
+        """A new post of the board in the standing room. A waking one is queued for the session;
+        any other waits in Matrix. Not a coroutine: the chat side calls it before its sync moves
+        on, so a waking post that `missed` could read is in the queue by then."""
+        room = self.rooms.get(name)
+        if room is None or not room.standing or not post.wakes:
+            return
+        room.wakes.append(post)
+        if room.waking is None or room.waking.done():
+            room.waking = self._spawn(self._hand_wakes(room))
 
     async def reaction(self, name: str, message_id: str, allow: bool) -> None:
         """👍 (allow) or 👎 from the operator on a message in a room or the lobby."""
@@ -755,7 +830,7 @@ class Daemon:
             await self._notice(room.name, "Nothing is running.")
             return
         # What the interrupted turn waits for. A turn that starts meanwhile keeps its own.
-        waiting = list(room.pending.values())
+        waiting, wake = list(room.pending.values()), room.wake
         before, room.in_turn = room.in_turn, None
         # The turn's own `Stop` can still come, and then sends what is held before this does.
         held_sent = room.held_sent
@@ -768,6 +843,8 @@ class Daemon:
             await self._notice(room.name, f"The turn wasn't interrupted: {e}")
             return
         log.info("room %s: turn interrupted (!interrupt)", room.name)
+        if room.wake is wake:
+            room.wake = None
         for p in waiting:
             if p.id not in room.pending:
                 continue  # its hook went with the turn
@@ -821,6 +898,7 @@ class Daemon:
             room.channel = None
         # Before anything is awaited: a `!queue` from here on finds no turn to wait for.
         in_turn, room.in_turn = room.in_turn, False
+        room.wake = room.turn_due = None
         if lost := self._drop_held(room):
             text += f" {lost}"
         if in_turn:
@@ -918,6 +996,7 @@ class Daemon:
         frame = {"type": "notice", "text": line, "chat_id": room.name}
         if not await self._write(channel, frame):
             return  # the next check finds it again
+        self._expect_turn(room)
         if pr.state == "open":
             watch.told = pr.head
         else:
@@ -951,13 +1030,46 @@ class Daemon:
     async def _send_message(
         self, room: Room, channel: asyncio.StreamWriter, text: str, thread: str | None
     ) -> bool:
+        """Send the session the operator's message; in the standing room, what it has to know of
+        the board's posts goes just before it."""
+        if not room.standing:
+            return await self._write_message(room, channel, text, thread)
+        async with room.sending:
+            missed, about = await self._missed(room), await self._event_of(room, thread)
+            live = room.listener()  # reading Matrix can take a while
+            if live is None:
+                return False
+            if news := news_text(missed, about):
+                frame = {"type": "board", "text": news, "chat_id": room.name}
+                if not await self._write(live, frame):
+                    return False
+            if not await self._write_message(room, live, text, thread):
+                return False
+            if missed is not None:
+                self.chat.handed_over(missed.ids, missed.mark)
+                if n := len(missed.posts) + missed.left_out:
+                    log.info("room %s: caught up on %d board post(s)", room.name, n)
+            return True
+
+    async def _write_message(
+        self, room: Room, channel: asyncio.StreamWriter, text: str, thread: str | None
+    ) -> bool:
         frame = {"type": "message", "text": text, "chat_id": room.name}
         if not await self._write(channel, frame):
             return False
         room.thread = thread
+        if room.wake is not None and room.wake.alone:
+            # From here the turn owes the operator an answer too, whatever it said to the post.
+            room.wake.alone, room.replied = False, False
+        self._expect_turn(room)
         room.record.last_message = self.clock()
         self.store.touch(room.name, room.record.last_message)
         return True
+
+    def _expect_turn(self, room: Room) -> None:
+        """Something was sent that starts a turn when none runs."""
+        if room.in_turn is not True:
+            room.turn_due = time.monotonic() + self.turn_wait
 
     async def _queue(self, room: Room, text: str, thread: str | None) -> None:
         """Hold a message until the running turn ends. With no turn running, or when the daemon
@@ -1024,19 +1136,22 @@ class Daemon:
                     continue
             await self._undelivered(room, why or "The session's channel dropped.")
 
-    async def _bring_up(self, room: Room) -> str | None:
-        """Wait until the session runs and its channel is connected, starting it if it is stopped.
-        Gives why not, for the room, when it doesn't come up."""
+    async def _bring_up(self, room: Room, post: BoardPost | None = None) -> str | None:
+        """Wait until the session runs and its channel is connected, starting it if it is stopped:
+        for the board's post, or else for the operator's message. Gives why not, for the room,
+        when it doesn't come up."""
         while room.state in ("starting", "stopping"):
             await asyncio.sleep(0.1)
         if room.state == "stopped":
+            cause = "a message" if post is None else post.label
             cannot = self._cannot_start(room)
             if cannot is not None:
-                log.info("room %s: not started for a message: %s", room.name, cannot[1])
+                log.info("room %s: not started for %s: %s", room.name, cause, cannot[1])
                 return cannot[0]
             room.state = "starting"
-            log.info("room %s: starting the session for a message", room.name)
-            await self._notice(room.name, "Starting the session for your message.")
+            log.info("room %s: starting the session for %s", room.name, cause)
+            what = "your message" if post is None else "the board's post"
+            await self._notice(room.name, f"Starting the session for {what}.")
             await self._start_session(room)  # says why when it fails
         deadline = time.monotonic() + self.connect_wait
         while room.state == "running" and room.channel is None and time.monotonic() < deadline:
@@ -1054,6 +1169,92 @@ class Daemon:
         log.info("room %s: %d waiting message(s) not delivered", room.name, n)
         what = "Your message wasn't" if n == 1 else f"Your last {n} messages weren't"
         await self._notice(room.name, f"{why} {what} delivered.")
+
+    # --- the board's posts --------------------------------------------------------------------
+
+    async def _hand_wakes(self, room: Room) -> None:
+        """Hand the standing room's session the waking posts, in order, starting it if it is
+        stopped. Each waits until no turn runs, so that the turn it starts is its own. One runs at
+        a time, and nothing else hands them over."""
+        while room.wakes:
+            post = room.wakes[0]
+            why = await self._bring_up(room, post)
+            if why is None:
+                if room.busy():
+                    await asyncio.sleep(0.1)
+                    continue
+                async with room.sending:
+                    if room.busy():
+                        continue  # a message went meanwhile
+                    if await self._send_wake(room, post):
+                        room.wakes.pop(0)
+                        continue
+                why = "The session's channel dropped."
+            room.wakes.pop(0)
+            log.info("room %s: not woken for %s", room.name, post.label)
+            text = f"{why} The session wasn't woken for this. It gets it before your next message."
+            await self._say(room.name, text, notice=True, thread=post.root)
+
+    async def _send_wake(self, room: Room, post: BoardPost) -> bool:
+        channel = room.listener()
+        frame = {"type": "board", "text": wake_text(post), "chat_id": post.id}
+        if channel is None or not await self._write(channel, frame):
+            return False
+        room.wake = Wake(post)
+        self._expect_turn(room)
+        room.record.last_message = self.clock()
+        self.store.touch(room.name, room.record.last_message)
+        self.chat.handed_over((post.id,))
+        log.info("room %s: woken for %s", room.name, post.label)
+        return True
+
+    async def _missed(self, room: Room) -> Missed | None:
+        """The board's posts the session wasn't told of; None when they can't be read, and then
+        they stay missed."""
+        try:
+            async with asyncio.timeout(READ_WAIT):
+                return await self.chat.missed(frozenset(p.id for p in room.wakes))
+        except Exception as e:
+            log.warning("room %s: the board's posts not read: %s", room.name, type(e).__name__)
+            return None
+
+    async def _event_of(self, room: Room, thread: str | None) -> BoardPost | None:
+        """The board's post that a thread is about, if it is about one that can be read."""
+        if thread is None:
+            return None
+        try:
+            return await self._read_post(thread)
+        except Exception as e:
+            log.warning("room %s: a thread's root not read: %s", room.name, type(e).__name__)
+            return None
+
+    async def _read_post(self, message_id: str) -> BoardPost | None:
+        async with asyncio.timeout(READ_WAIT):
+            return await self.chat.board_post(message_id)
+
+    async def _for_the_board(
+        self, room: Room, text: str, thread: str | None, reply_to: str | None
+    ) -> bool:
+        """Whether a message in the standing room answers a decision: `answer <id> ...`, or a
+        number as a reply to a decision's post or in its thread. The board reads those itself."""
+        if not grammar.is_board_answer(text):
+            if not grammar.is_number(text):
+                return False
+            try:
+                about = [await self._read_post(m) for m in (thread, reply_to) if m is not None]
+            except Exception as e:
+                # It may be meant for the board: it must not answer the session's question.
+                log.warning("room %s: a number's post not read: %s", room.name, type(e).__name__)
+                await self._notice(
+                    room.name,
+                    "What this number answers couldn't be read, so the session didn't get it. To "
+                    "answer the session, send it in the main timeline and not as a reply.",
+                )
+                return True
+            if not any(post is not None and post.kind == DECISION for post in about):
+                return False
+        log.info("room %s: an answer to a decision, left to the board", room.name)
+        return True
 
     def _new_id(self, room: Room) -> str:
         while True:
@@ -1293,7 +1494,8 @@ class Daemon:
                     room.replied = True
                     room.record.last_message = self.clock()
                     self.store.touch(room.name, room.record.last_message)
-                    await self._say(room.name, text, thread=room.thread)
+                    thread, quiet = room.route(frame.get("chat_id"))
+                    await self._say(room.name, text, notice=quiet, thread=thread)
             case "permission_request":
                 await self._permission_request(room, frame)
             case "watch_pr":
@@ -1347,17 +1549,22 @@ class Daemon:
     async def _event(self, room: Room, frame: Frame) -> None:
         match frame.get("event"):
             case "UserPromptSubmit":
-                room.in_turn, room.replied = True, False
+                room.in_turn, room.replied, room.turn_due = True, False, None
+                if room.wake is not None:
+                    room.wake.begun = True
                 await self._typing(room.name, True)
             case "Stop":
                 room.in_turn = False
-                thread = room.thread  # the ended turn's: a message sent from here on can move it
+                # The ended turn's: a message sent from here on can move it.
+                thread, quiet = room.route()
+                if room.wake is not None and room.wake.begun:
+                    room.wake = None
                 await self._typing(room.name, False)
                 last = frame.get("last_assistant_message")
                 if not room.replied and isinstance(last, str) and last.strip():
                     room.record.last_message = self.clock()
                     self.store.touch(room.name, room.record.last_message)
-                    await self._say(room.name, last, thread=thread)
+                    await self._say(room.name, last, notice=quiet, thread=thread)
                 await self._send_held(room)
             case "SessionStart":
                 source = frame.get("source")

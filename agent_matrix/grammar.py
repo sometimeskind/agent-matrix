@@ -19,6 +19,10 @@ Room:
     resume                          start a stopped session again
     yes <id> / no <id> [reason]     settle an approval, a question's skip or a plan
     <number>...                     answer the open question (one number per question)
+
+The Operations room, where the board reads the operator's answer to a decision itself:
+    answer <id> <number or text>    left to the board
+    <number>                        the same, as a reply to a decision's post or in its thread
 """
 
 from __future__ import annotations
@@ -232,3 +236,17 @@ def parse_room(text: str) -> RoomCommand:
     if parts and all(_NUMBERS_RE.match(p) for p in parts):
         return Numbers(tuple(tuple(int(n) for n in p.split(",")) for p in parts))
     return Text(text)
+
+
+# A board item's ID is eight lowercase letters and digits; a phone may capitalise what is typed.
+_BOARD_ANSWER_RE = re.compile(r"answer\s+[a-z0-9]{8}\s+\S", re.IGNORECASE)
+
+
+def is_board_answer(text: str) -> bool:
+    """Whether it is `answer <id> <number or text>`, which answers a decision on the board."""
+    return _BOARD_ANSWER_RE.match(text.strip()) is not None
+
+
+def is_number(text: str) -> bool:
+    """Whether it is one number and nothing else, which can answer a decision or a question."""
+    return re.fullmatch(r"[0-9]+", text.strip()) is not None

@@ -4,7 +4,8 @@ The bot is an application service with no URL (homelab docs/matrix/README.md, Th
 request carries the registration's `as_token` and `?user_id=<the bot>`, and the bot polls
 `/sync` like any client. It makes its own rooms and invites the operator; nobody else is
 invited, except the board's bot to the standing room, and only the operator's messages and
-reactions are passed on.
+reactions are passed on as such. The board's bot is heard in the standing room only, and its
+posts are events (`agent_matrix.board`), never messages.
 
 - **Rooms**: a Space ("Working rooms"), the lobby in it, and a room per session in it. Their IDs
   are kept in the store's `meta`, so a restart finds them again. The standing room, Operations,
@@ -18,7 +19,10 @@ reactions are passed on.
   names it back for the session's replies, which go in that thread. The lobby has none.
 - **Sync**: the operator's events are handled in order within a room, rooms side by side. A
   message older than `max_age` (sent while the daemon was away) is not acted on: the room is
-  told to send it again.
+  told to send it again. A post of the board that old wakes no session.
+- **The board's posts** are read back from Matrix when the session is to be told of them. Kept in
+  `meta`: the sync token up to which it was told, and the IDs of later posts it was told of by
+  themselves. No text of theirs is stored.
 """
 
 from __future__ import annotations
@@ -29,7 +33,8 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import quote
@@ -37,6 +42,7 @@ from urllib.parse import quote
 import httpx2
 from markdown_it import MarkdownIt
 
+from agent_matrix.board import MAX_POSTS, BoardPost, Missed, read_post
 from agent_matrix.daemon import LOBBY, OPERATIONS
 from agent_matrix.store import RoomRecord, Store
 
@@ -50,6 +56,10 @@ TYPING_LIMIT = 3 * 3600.0  # a turn's typing never runs longer than this
 MAX_AGE = 30 * 60.0
 ALLOW_KEYS = ("👍",)
 DENY_KEYS = ("👎",)
+# The standing room's keys in the store's `meta`.
+ROOM_KEY = f"room:{OPERATIONS}:matrix"
+MARK_KEY = f"room:{OPERATIONS}:mark"
+HANDED_KEY = f"room:{OPERATIONS}:handed"
 
 _md = MarkdownIt("commonmark", {"html": False, "breaks": True}).enable(["table", "strikethrough"])
 
@@ -74,7 +84,11 @@ class Handler(Protocol):
 
     async def lobby(self, text: str) -> None: ...
 
-    async def room_message(self, name: str, text: str, thread: str | None = None) -> None: ...
+    async def room_message(
+        self, name: str, text: str, thread: str | None = None, reply_to: str | None = None
+    ) -> None: ...
+
+    def board_post(self, name: str, post: BoardPost) -> None: ...
 
     async def reaction(self, name: str, message_id: str, allow: bool) -> None: ...
 
@@ -85,7 +99,8 @@ class MatrixConfig:
     user_id: str
     operator: str
     as_token: str
-    # The board's bot, invited to the standing room; None where there is no such room.
+    # The board's bot, invited to the standing room and heard there; None where there is no such
+    # room.
     board_bot: str | None = None
 
     @property
@@ -361,6 +376,64 @@ class MatrixChat:
         except MatrixError as e:
             log.info("typing: %s", e)
 
+    # --- the board's posts ------------------------------------------------------------------
+
+    async def missed(self, skip: frozenset[str]) -> Missed:
+        """Read the board's posts from the mark up to the last sync, oldest first. Nothing is
+        awaited before that point is taken, so every waking post up to it is known to the core."""
+        at, to = self.store.meta.get(MARK_KEY), self.store.meta.get("since")
+        bot = self.config.board_bot
+        if at is None or to is None or at == to or bot is None:
+            return Missed(mark=to)
+        handed = self._handed()
+        newest: deque[BoardPost] = deque(maxlen=MAX_POSTS)
+        ids: list[str] = []
+        new, skipped = 0, False
+        wanted = {"types": ["m.room.message"], "senders": [bot]}
+        params = {"dir": "f", "from": at, "to": to, "limit": "100", "filter": json.dumps(wanted)}
+        path = f"/rooms/{quote(self._room_id(OPERATIONS))}/messages"
+        while True:
+            page = await self.request("GET", path, params=params)
+            for event in page.get("chunk", []):
+                post = read_post(event, bot)
+                if post is None:
+                    continue
+                if post.id in skip:
+                    skipped = True
+                    continue
+                ids.append(post.id)
+                if post.id not in handed:
+                    new += 1
+                    newest.append(post)
+            end = page.get("end")  # left out when there is no more; a page may also be empty
+            if not isinstance(end, str) or end == params["from"]:
+                break
+            params["from"] = end
+        mark = None if skipped else to
+        return Missed(tuple(newest), new - len(newest), tuple(ids), mark)
+
+    def _handed(self) -> list[str]:
+        return self.store.meta.get(HANDED_KEY, "").split()
+
+    def handed_over(self, ids: Sequence[str], mark: str | None = None) -> None:
+        # What lies before the mark isn't read again, so its IDs needn't be kept.
+        kept = [i for i in self._handed() if i not in ids]
+        if mark is None:
+            kept += ids
+        else:
+            self.store.meta[MARK_KEY] = mark
+        self.store.meta[HANDED_KEY] = " ".join(kept)
+        self.store.save()
+
+    async def board_post(self, message_id: str) -> BoardPost | None:
+        path = f"/rooms/{quote(self._room_id(OPERATIONS))}/event/{quote(message_id, safe='')}"
+        return read_post(await self.request("GET", path), self.config.board_bot)
+
+    def _set_mark(self, at: str) -> None:
+        """Begin the board's posts at a sync token, once, when the standing room is there."""
+        if ROOM_KEY in self.store.meta:
+            self.store.meta.setdefault(MARK_KEY, at)
+
     # --- sync -------------------------------------------------------------------------------
 
     async def sync_once(self, handler: Handler, timeout_ms: int = SYNC_TIMEOUT_MS) -> None:
@@ -371,8 +444,10 @@ class MatrixChat:
             params["timeout"] = "0"
             data = await self.request("GET", "/sync", params=params)
             self.store.meta["since"] = data["next_batch"]
+            self._set_mark(data["next_batch"])
             self.store.save()
             return
+        self._set_mark(since)
         params |= {"since": since, "timeout": str(timeout_ms)}
         data = await self.request("GET", "/sync", params=params)
         names = self._names()
@@ -384,6 +459,10 @@ class MatrixChat:
             for event in room.get("timeline", {}).get("events", []):
                 if event.get("sender") == self.config.operator:
                     self._dispatch(handler, room_id, name, event)
+                elif name == OPERATIONS:
+                    post = read_post(event, self.config.board_bot)
+                    if post is not None and self.clock() - post.at <= self.max_age:
+                        handler.board_post(name, post)
         self.store.meta["since"] = data["next_batch"]
         self.store.save()
 
@@ -449,7 +528,9 @@ class MatrixChat:
         if name == LOBBY:
             await handler.lobby(text)
         else:
-            await handler.room_message(name, text, thread=_thread(relates))
+            await handler.room_message(
+                name, text, thread=_thread(relates), reply_to=_reply_to(relates)
+            )
 
 
 def _thread(relates: dict[str, Any]) -> str | None:
@@ -458,6 +539,16 @@ def _thread(relates: dict[str, Any]) -> str | None:
     if relates.get("rel_type") == "m.thread" and isinstance(root, str):
         return root
     return None
+
+
+def _reply_to(relates: dict[str, Any]) -> str | None:
+    """The message a reply is to. A thread's message names one for clients without threads, which
+    is no reply."""
+    if relates.get("is_falling_back") is True:
+        return None
+    reply: dict[str, Any] = relates.get("m.in_reply_to") or {}
+    target = reply.get("event_id")
+    return target if isinstance(target, str) else None
 
 
 def _strip_reply_fallback(body: str, relates: dict[str, Any]) -> str:

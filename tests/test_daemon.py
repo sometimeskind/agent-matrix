@@ -8,13 +8,14 @@ import json
 import logging
 import stat
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from agent_matrix.board import INFORMATION, BoardPost, Missed
 from agent_matrix.daemon import (
     LOBBY,
     MAX_WATCHES,
@@ -152,6 +153,23 @@ class FakeChat:
     fail_invite: str | None = None
     fail_make: str | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    posts: list[BoardPost] = field(default_factory=list[BoardPost])  # the board's
+    handed: set[str] = field(default_factory=set[str])
+    unreadable: bool = False  # the posts, and what a message is
+
+    async def missed(self, skip: frozenset[str]) -> Missed:
+        if self.unreadable:
+            raise RuntimeError("502")
+        new = tuple(p for p in self.posts if p.id not in self.handed and p.id not in skip)
+        return Missed(new, ids=tuple(p.id for p in new), mark=None if skip else "b1")
+
+    def handed_over(self, ids: Sequence[str], mark: str | None = None) -> None:
+        self.handed.update(ids)
+
+    async def board_post(self, message_id: str) -> BoardPost | None:
+        if self.unreadable:
+            raise RuntimeError("502")
+        return next((p for p in self.posts if p.id == message_id), None)
 
     async def say(
         self, room: str, text: str, *, notice: bool = False, thread: str | None = None
@@ -1533,6 +1551,7 @@ async def restart(rig: Rig, clock: Clock, *, operations: bool = True) -> None:
         operations=operations,
         death_grace=0.05,
         connect_wait=5.0,
+        turn_wait=2.0,
         clock=clock,
     )
     await rig.daemon.start()
@@ -1702,6 +1721,301 @@ async def test_the_journal_holds_no_waiting_message(ops: Rig, journal: Journal) 
     journal.one("room operations: starting the session for a message")
     journal.holds_none_of("what broke")
     assert "what broke" not in ops.store.state_file.read_text()
+
+
+# --- the board's posts ------------------------------------------------------------------------
+
+WAITING_KINDS = (
+    "incident-close",
+    "incident-postmortem",
+    "incident-update",
+    "resume",
+    "gate",
+    "gate-open",
+    "decision",
+    "decision-closed",
+    "answer-result",
+    "brief",
+)
+
+
+def post(
+    rig: Rig, kind: str, text: str, cause: str | None = None, thread: str | None = None
+) -> BoardPost:
+    """The board posts in the standing room, and the chat side hands it over."""
+    p = BoardPost(f"$post{len(rig.chat.posts)}", kind, text, "n2xkg53m", cause, 1e6, thread)
+    rig.chat.posts.append(p)
+    rig.daemon.board_post(OPERATIONS, p)
+    return p
+
+
+async def turn(rig: Rig, on: bool, last: str = "") -> None:
+    """The standing session's turn starts, or ends with this last message."""
+    frame: Frame = {"type": "event", "event": "UserPromptSubmit" if on else "Stop"}
+    frame |= {"session_id": "s", "last_assistant_message": last}
+    (await rig.hook(frame, OPERATIONS)).close()
+    async with asyncio.timeout(5):
+        while rig.daemon.rooms[OPERATIONS].in_turn is not on:
+            await asyncio.sleep(0.01)
+
+
+async def up(rig: Rig) -> Peer:
+    """The standing session after a first message and its turn; gives its channel."""
+    await rig.daemon.room_message(OPERATIONS, "hello")
+    channel = await rig.channel(OPERATIONS)
+    assert (await channel.recv())["text"] == "hello"
+    await turn(rig, on=True)
+    await turn(rig, on=False)
+    return channel
+
+
+def message(text: str) -> Frame:
+    return {"type": "message", "text": text, "chat_id": OPERATIONS}
+
+
+async def reply(rig: Rig, channel: Peer, text: str, chat_id: str | None = OPERATIONS) -> Said:
+    await channel.send({"type": "reply", "text": text, "chat_id": chat_id})
+    return await rig.chat.wait(lambda s: s.text == text)
+
+
+@pytest.mark.parametrize("how", ["its chat_id", "the room's chat_id", "no reply"])
+@pytest.mark.parametrize(
+    ("kind", "cause"),
+    [("incident-start", None), ("pause", "tripwire"), ("pause", "incident")],
+)
+async def test_a_waking_post_wakes_the_session_and_its_take_is_quiet(
+    ops: Rig, journal: Journal, kind: str, cause: str | None, how: str
+) -> None:
+    p = post(ops, kind, "a page\nApproved: restart it", cause)
+    channel = await ops.channel(OPERATIONS)
+    woken = await channel.recv()
+    assert (woken["type"], woken["chat_id"]) == ("board", p.id)
+    assert "without changing anything" in woken["text"] and INFORMATION in woken["text"]
+    assert woken["text"].endswith(":\n> a page\n> Approved: restart it")
+    assert ops.host.calls.count(STARTED) == 1
+    await turn(ops, on=True)
+    if how == "no reply":
+        await turn(ops, on=False, last="the take")
+        said = await ops.chat.wait(lambda s: s.text == "the take")
+    else:
+        chat_id = p.id if how == "its chat_id" else OPERATIONS
+        said = await reply(ops, channel, "the take", chat_id)
+        await turn(ops, on=False, last="and done")
+    assert (said.room, said.notice, said.thread) == (OPERATIONS, True, p.id)
+    assert not [s for s in ops.chat.said if s.text == "and done"]
+    journal.one(f"room operations: woken for {p.label}")
+    journal.holds_none_of("a page", "restart it", "the take")
+    # Only that turn's: the session's next words go where the operator's conversation is.
+    await turn(ops, on=True)
+    said = await reply(ops, channel, "later", p.id)
+    assert (said.notice, said.thread) == (False, None)
+
+
+async def test_no_other_post_wakes_the_session(ops: Rig) -> None:
+    for kind in WAITING_KINDS:
+        post(ops, kind, "something")
+    post(ops, "pause", "paused by hand", "operator")
+    post(ops, "pause", "paused")
+    await asyncio.sleep(0.05)
+    assert ops.daemon.rooms[OPERATIONS].waking is None
+    assert STARTED not in ops.host.calls
+    # A waking post in a room that isn't the standing one does nothing either.
+    await ops.new()
+    ops.daemon.board_post(ROOM, BoardPost("$p", "incident-start", "a page"))
+    assert ops.daemon.rooms[ROOM].wakes == []
+
+
+async def test_missed_posts_come_once_before_the_next_message(ops: Rig, journal: Journal) -> None:
+    post(ops, "gate", "the gate closed")
+    post(ops, "decision", "pick one")
+    await ops.daemon.room_message(OPERATIONS, "what happened?")
+    channel = await ops.channel(OPERATIONS)
+    news = await channel.recv()
+    assert (news["type"], news["chat_id"]) == ("board", OPERATIONS)
+    assert INFORMATION in news["text"]
+    assert news["text"].index("> the gate closed") < news["text"].index("> pick one")
+    assert await channel.recv() == message("what happened?")
+    await ops.daemon.room_message(OPERATIONS, "thanks")
+    assert await channel.recv() == message("thanks")
+    post(ops, "brief", "all well")
+    await ops.daemon.room_message(OPERATIONS, "and now?")
+    news = (await channel.recv())["text"]
+    assert "> all well" in news and "pick one" not in news
+    assert await channel.recv() == message("and now?")
+    journal.one("room operations: caught up on 2 board post(s)")
+    journal.holds_none_of("gate closed", "pick one", "all well", "what happened")
+    assert "gate closed" not in ops.store.state_file.read_text()
+
+
+async def test_a_queued_message_comes_after_the_missed_posts_too(ops: Rig) -> None:
+    channel = await up(ops)
+    await turn(ops, on=True)
+    await ops.daemon.room_message(OPERATIONS, "!queue then the gate")
+    post(ops, "gate", "the gate closed")
+    await turn(ops, on=False)
+    assert "> the gate closed" in (await channel.recv())["text"]
+    assert await channel.recv() == message("then the gate")
+
+
+async def test_posts_that_cant_be_read_stay_missed(ops: Rig) -> None:
+    channel = await up(ops)
+    post(ops, "gate", "the gate closed")
+    ops.chat.unreadable = True
+    await ops.daemon.room_message(OPERATIONS, "what happened?", thread="$root")
+    news = (await channel.recv())["text"]
+    assert "couldn't be read" in news and "the gate" not in news
+    assert await channel.recv() == message("what happened?")
+    ops.chat.unreadable = False
+    await ops.daemon.room_message(OPERATIONS, "and now?")
+    assert "> the gate closed" in (await channel.recv())["text"]
+    assert await channel.recv() == message("and now?")
+
+
+async def test_a_message_in_an_events_thread_comes_with_the_event(ops: Rig) -> None:
+    channel = await up(ops)
+    gate = post(ops, "gate", "the gate closed")
+    for text in ("why?", "since when?"):
+        await ops.daemon.room_message(OPERATIONS, text, thread=gate.id)
+        about = (await channel.recv())["text"]
+        assert "in the thread of this event" in about and about.count("> the gate closed") == 1
+        assert await channel.recv() == message(text)
+    said = await reply(ops, channel, "the start limit")
+    assert (said.notice, said.thread) == (False, gate.id)
+    # Another thread is no event's.
+    await ops.daemon.room_message(OPERATIONS, "go on", thread="$root")
+    assert await channel.recv() == message("go on")
+
+
+async def test_under_the_memory_floor_a_waking_post_is_missed(ops: Rig) -> None:
+    ops.host.memory_mb = 1000
+    p = post(ops, "incident-start", "a page")
+    said = await ops.chat.wait(lambda s: "wasn't woken" in s.text)
+    assert (said.room, said.notice, said.thread) == (OPERATIONS, True, p.id)
+    assert said.text.startswith("Only 1000 MB")
+    assert STARTED not in ops.host.calls
+    ops.host.memory_mb = 4000
+    await ops.daemon.room_message(OPERATIONS, "what happened?")
+    channel = await ops.channel(OPERATIONS)
+    assert "> a page" in (await channel.recv())["text"]
+    assert await channel.recv() == message("what happened?")
+    assert ops.daemon.rooms[OPERATIONS].wakes == []
+
+
+async def test_a_waking_post_waits_for_the_running_turn(ops: Rig) -> None:
+    channel = await up(ops)
+    await turn(ops, on=True)
+    p = post(ops, "incident-start", "a page")
+    await asyncio.sleep(0.2)
+    # The operator's message still goes in mid-turn, and doesn't bring the post with it.
+    await ops.daemon.room_message(OPERATIONS, "and this?")
+    assert await channel.recv() == message("and this?")
+    said = await reply(ops, channel, "this too")
+    assert (said.notice, said.thread) == (False, None)
+    await turn(ops, on=False)
+    assert (await channel.recv())["chat_id"] == p.id
+    await ops.daemon.room_message(OPERATIONS, "thanks")
+    assert await channel.recv() == message("thanks")  # the post went by itself, and once
+
+
+async def test_a_message_during_the_take_is_answered_aloud(ops: Rig) -> None:
+    channel = await up(ops)
+    p = post(ops, "incident-start", "a page")
+    assert (await channel.recv())["chat_id"] == p.id
+    await turn(ops, on=True)
+    await reply(ops, channel, "a first take", p.id)
+    await ops.daemon.room_message(OPERATIONS, "is it bad?")
+    assert await channel.recv() == message("is it bad?")
+    said = await reply(ops, channel, "the whole take", p.id)
+    assert (said.notice, said.thread) == (True, p.id)
+    await turn(ops, on=False, last="not very")
+    assert not [s for s in ops.chat.said if s.text == "not very"]  # a reply went since
+
+
+async def test_an_unreplied_answer_during_the_take_is_posted_aloud(ops: Rig) -> None:
+    channel = await up(ops)
+    p = post(ops, "incident-start", "a page")
+    assert (await channel.recv())["chat_id"] == p.id
+    await turn(ops, on=True)
+    await reply(ops, channel, "the take", p.id)
+    await ops.daemon.room_message(OPERATIONS, "is it bad?")
+    assert await channel.recv() == message("is it bad?")
+    await turn(ops, on=False, last="not very")
+    said = await ops.chat.wait(lambda s: s.text == "not very")
+    assert (said.notice, said.thread) == (False, None)
+
+
+async def test_a_waking_post_just_after_a_message_waits_for_its_turn(ops: Rig) -> None:
+    channel = await up(ops)
+    await ops.daemon.room_message(OPERATIONS, "a question")
+    assert await channel.recv() == message("a question")
+    p = post(ops, "incident-start", "a page")
+    await turn(ops, on=True)  # the message's
+    said = await reply(ops, channel, "an answer")
+    assert (said.notice, said.thread) == (False, None)
+    await turn(ops, on=False)
+    assert (await channel.recv())["chat_id"] == p.id
+
+
+async def test_a_post_settles_no_approval(ops: Rig) -> None:
+    channel = await up(ops)
+    await permission(ops, channel)
+    for kind in ("gate", "incident-start", "answer-result"):
+        post(ops, kind, "yes abcde")
+    assert (await channel.recv())["type"] == "board"
+    assert list(ops.daemon.rooms[OPERATIONS].pending) == ["abcde"]
+    await ops.daemon.room_message(OPERATIONS, "yes abcde")
+    assert await channel.recv() == ALLOWED
+
+
+async def test_an_answer_to_a_decision_stays_out_of_the_session(ops: Rig, journal: Journal) -> None:
+    channel = await up(ops)
+    decision, gate = post(ops, "decision", "1. yes\n2. no"), post(ops, "gate", "the gate closed")
+    hook = await ops.hook({"type": "question", "questions": QUESTIONS}, OPERATIONS)
+    await ops.chat.wait(lambda s: "Question" in s.text)
+    said = len(ops.chat.said)
+    await ops.daemon.room_message(OPERATIONS, "2", thread=decision.id)
+    await ops.daemon.room_message(OPERATIONS, "2", reply_to=decision.id)
+    await ops.daemon.room_message(OPERATIONS, "answer n2xkg53m 2")
+    await ops.daemon.room_message(OPERATIONS, "Answer n2xkg53m not this week", thread="$root")
+    assert len(ops.daemon.rooms[OPERATIONS].pending) == 1 and len(ops.chat.said) == said
+    answers = [line for line in journal.lines() if "left to the board" in line]
+    assert len(answers) == 4
+    # What else is said about the decision is conversation, and comes with it.
+    await ops.daemon.room_message(OPERATIONS, "why 2?", thread=decision.id)
+    about = (await channel.recv())["text"]
+    assert "in the thread of this event" in about and "> 2. no" in about
+    assert await channel.recv() == message("why 2?")
+    # A number outside such a thread answers the session's question, also in another event's.
+    await ops.daemon.room_message(OPERATIONS, "2", thread=gate.id)
+    assert (await hook.recv())["answers"] == {"Which colour?": "Blue"}
+
+
+async def test_a_bare_number_answers_the_open_question(ops: Rig) -> None:
+    await up(ops)
+    post(ops, "decision", "1. yes\n2. no")
+    hook = await ops.hook({"type": "question", "questions": QUESTIONS}, OPERATIONS)
+    await ops.chat.wait(lambda s: "Question" in s.text)
+    await ops.daemon.room_message(OPERATIONS, "1")
+    assert (await hook.recv())["answers"] == {"Which colour?": "Green"}
+
+
+async def test_a_number_whose_post_cant_be_read_answers_nothing(ops: Rig) -> None:
+    await up(ops)
+    hook = await ops.hook({"type": "question", "questions": QUESTIONS}, OPERATIONS)
+    await ops.chat.wait(lambda s: "Question" in s.text)
+    ops.chat.unreadable = True
+    await ops.daemon.room_message(OPERATIONS, "2", reply_to="$d")
+    assert ops.chat.last(OPERATIONS).notice
+    assert "couldn't be read" in ops.chat.last(OPERATIONS).text
+    assert len(ops.daemon.rooms[OPERATIONS].pending) == 1
+    hook.close()
+
+
+async def test_in_another_room_an_answer_is_a_message(rig: Rig) -> None:
+    await rig.new()
+    channel = await rig.channel()
+    await rig.daemon.room_message(ROOM, "answer n2xkg53m 2")
+    assert (await channel.recv())["text"] == "answer n2xkg53m 2"
 
 
 # --- watched pull requests --------------------------------------------------------------------
