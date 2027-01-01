@@ -2567,7 +2567,7 @@ async def test_real_channel_watches_and_names_the_daemon(
 # --- the queue of session items ---------------------------------------------------------------
 
 HOUR = 3600.0
-STARTED_BY_QUEUE = "The daemon started this room for the board's session item"
+STARTED_BY_QUEUE = "The daemon started this session for the board's session item"
 
 
 def item(n: int, issue: int | None = None, repo: str = "sometimeskind/homelab") -> QueueItem:
@@ -2712,10 +2712,55 @@ async def test_an_item_is_started_once_also_over_a_restart(auto: Rig, clock: Clo
     assert not auto.daemon.rooms and "no item is left" in why(auto)
 
 
-async def test_an_item_whose_issue_has_a_room_is_left_to_it(auto: Rig) -> None:
+async def test_an_item_goes_to_its_issues_room_once_that_is_stopped(
+    auto: Rig, clock: Clock
+) -> None:
     await auto.new("new homelab 103")
-    await start_item(auto, "homelab-102")
+    await start_item(auto, "homelab-102")  # the operator's session there is live: not disturbed
     assert queue_rooms(auto) == ["item0002"]
+    await auto.daemon.room_message("homelab-103", "!stop")
+    made = list(auto.chat.made)
+    await start_item(auto, "homelab-103")
+    assert auto.chat.made == made and len(auto.daemon.rooms) == 2
+    assert queue_rooms(auto) == ["item0003", "item0002"]
+    assert "Started `homelab-103` again" in auto.chat.last(LOBBY).text
+    assert auto.host.calls.count(("brief", "homelab-103")) == 1
+    await room_turn(auto, "homelab-103")
+    clock.now += 31 * 60
+    await auto.daemon.reconcile()
+    assert auto.daemon.rooms["homelab-103"].waits
+
+
+async def test_a_second_item_of_an_issue_waits_for_the_first_to_close(
+    auto: Rig, clock: Clock
+) -> None:
+    first, second = item(1, 50), item(2, 50)
+    auto.host.items = [first]
+    await start_item(auto, "homelab-50")
+    await auto.daemon.lobby("stop homelab-50")
+    auto.host.items = [first, second]
+    await auto.daemon.check_queue()
+    assert queue_rooms(auto) == ["item0001"] and "no item is left" in why(auto)
+    auto.host.items = [second]
+    await start_item(auto, "homelab-50")
+    assert queue_rooms(auto) == ["item0002"] and not auto.daemon.rooms["homelab-50"].closed
+    await requeue(auto, clock)
+    assert queue_rooms(auto) == ["item0002"]
+
+
+async def test_a_room_resumed_during_the_checks_keeps_its_session(auto: Rig) -> None:
+    await auto.new("new homelab 103")
+    await auto.daemon.room_message("homelab-103", "!stop")
+    may_start = auto.host.may_start
+
+    async def resumed_meanwhile() -> str | None:
+        await auto.daemon.room_message("homelab-103", "resume")
+        return await may_start()
+
+    auto.host.may_start = resumed_meanwhile
+    await auto.daemon.check_queue()
+    assert not queue_rooms(auto) and "was just started" in why(auto)
+    assert "item0003" not in auto.store.started
 
 
 async def test_an_item_without_an_issue_gets_a_homelab_room(auto: Rig) -> None:

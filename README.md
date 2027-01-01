@@ -100,7 +100,8 @@ Each post of the board carries the field `id.prins.event` in its content: `{"kin
 
 With `--auto-slots <n>` the daemon makes rooms for the board's open `session` items by itself (homelab#4872). The default is 0, which changes nothing.
 
-- **What starts:** the newest item that had no room yet and whose issue has no room. Every 5 minutes the daemon reads the queue and starts one item at most. An item without an issue gets a homelab room.
+- **What starts:** the newest item that wasn't started yet. Every 5 minutes the daemon reads the queue and starts one item at most. An item without an issue gets a homelab room of its own.
+- **An issue that has a room** keeps it, also when the operator made it: its stopped session is started again, with its context, and gets the item's prompt. From then on the room follows the queue's rules. While its session is live, or the room waits for the operator on another open item, the item waits and the next one goes first.
 - **When nothing starts:** the queue's sessions have all `n` slots, four sessions are live, memory is under the floor, five of the queue's rooms wait for the operator, or the host says the factory is held or can't tell.
 - **Once each:** an item is started once, also over a daemon restart and when its room is gone. One whose repo isn't there is passed over, and the lobby says so. So it does for one whose session never started and whose room was forgotten.
 - **The prompt** goes to the session as soon as its channel is connected, from `user="queue"` and never as the operator's words. The daemon puts its own text before it: check that the item is still needed, do what can be done alone, never merge, take approvals from the operator only, and end by saying what is needed. The prompt is never in `state.json` or the journal; one that a restart lost is read from the board again.
@@ -224,7 +225,7 @@ Each frame is one JSON object on its own line, over the daemon's unix socket. A 
 | daemon → channel | `permission` (`request_id`, `behavior`) | settle a permission prompt |
 | daemon → channel | `notice` (`text`, `chat_id`) | the daemon's own message, into the session with `user="daemon"`: an event of a watched pull request |
 | daemon → channel | `board` (`text`, `chat_id`) | [the board's posts](#the-boards-posts), into the session with `user="board"`. For one that wakes it, `chat_id` is the post's message ID, and a `reply` with it is the take |
-| daemon → channel | `queue` (`text`, `chat_id`) | the board item the room was made for, into the session with `user="queue"` |
+| daemon → channel | `queue` (`text`, `chat_id`) | the board item the session was started for, into the session with `user="queue"` |
 | channel → daemon | `reply` (`text`, `chat_id`) | the session's answer |
 | channel → daemon | `watch_pr` (`id`, `repo`, `number`) → `watch_answer` (`id`, `ok`, `text`) | watch a pull request; `ok` is false when it isn't watched, and `text` is what the tool gives the session |
 | channel → daemon | `permission_request` (`request_id`, `tool_name`, `description`, `input_preview`, `replay`) | a prompt is waiting; `replay` when sent again after a reconnect |

@@ -119,8 +119,9 @@ def queue_text(item: QueueItem) -> str:
     """What a session gets of the board item its room was made for."""
     on = f" on {item.repo}#{item.issue}" if item.issue is not None else ""
     return (
-        f"The daemon started this room for the board's session item `{item.id}`{on}. The operator "
-        "didn't start it and may not be reading along.\n\n"
+        f"The daemon started this session for the board's session item `{item.id}`{on}. The "
+        "operator didn't start it and may not be reading along. If the room was used before, this "
+        "is a new task in it.\n\n"
         "- First check that the work is still needed: the item may be weeks old. If it isn't, say "
         "so and stop.\n"
         "- Then do all you can without the operator. Push branches and open pull requests, but "
@@ -240,7 +241,7 @@ class Room:
     wakes: list[BoardPost] = field(default_factory=list[BoardPost])
     waking: asyncio.Task[Any] | None = None
     wake: Wake | None = None
-    # The board item the room was made for, as the store has it; None for any other room.
+    # The board item the room was made for, or taken again for, as the store has it; else None.
     auto: Auto | None = None
     # That item's prompt, until the session has it. In memory only, as all message text: after a
     # restart it is read from the board again.
@@ -749,10 +750,7 @@ class Daemon:
             raise NotMade(f"No room made: {e}", str(e)) from e
         room = Room(record, state="starting")
         if item is not None:
-            room.auto, room.prompt = Auto(item.id), queue_text(item)
-            self.store.autos[name] = room.auto
-            self.store.started.append(item.id)
-            self.store.save()
+            self._take_item(room, item)
         self.rooms[name] = room
         try:
             await self._listen(room)
@@ -839,7 +837,7 @@ class Daemon:
         if watches := self.store.watches.get(room.name):
             text += f" Watching: {self._refs(watches)}."
         if room.auto is not None:
-            text += f" The room was made for board item `{room.auto.item}`"
+            text += f" The room is for board item `{room.auto.item}`"
             text += ", which is closed or put off." if room.closed else "."
         return text
 
@@ -880,18 +878,32 @@ class Daemon:
         cannot = self._cannot_start()
         return cannot[1] if cannot is not None else None
 
+    def _room_of(self, item: QueueItem) -> Room | None:
+        """The room that the item's issue has already."""
+        if item.issue is None or item.repo is None:
+            return None
+        on = (item.repo.lower(), item.issue)
+        rooms = self.rooms.values()
+        return next((r for r in rooms if (r.record.repo.lower(), r.record.issue) == on), None)
+
     def _unstarted(self) -> list[QueueItem]:
-        """The queue's items that had no room and whose issue has none, newest first."""
-        taken = {
-            (r.record.repo.lower(), r.record.issue)
-            for r in self.rooms.values()
-            if r.record.issue is not None
-        }
-        return [
-            i
-            for i in self.items or []
-            if i.id not in self.store.started and ((i.repo or "").lower(), i.issue) not in taken
-        ]
+        """The queue's items that can be started, newest first. One whose issue has a room goes to
+        that room, once its session is stopped and it waits for the operator on no other item."""
+        ready: list[QueueItem] = []
+        for item in self.items or []:
+            room = self._room_of(item)
+            free = room is None or (room.state == "stopped" and not room.waits)
+            if item.id not in self.store.started and free:
+                ready.append(item)
+        return ready
+
+    def _take_item(self, room: Room, item: QueueItem) -> None:
+        """Make a room the item's. The item is then started, whatever becomes of its session."""
+        room.auto, room.prompt = Auto(item.id), queue_text(item)
+        room.closed = room.closing = False
+        self.store.autos[room.name] = room.auto
+        self.store.started.append(item.id)
+        self.store.save()
 
     async def check_queue(self) -> None:
         """Read the board's queue, see which rooms' items are closed, and start one item when a
@@ -950,7 +962,21 @@ class Daemon:
         except (HostError, OSError) as e:
             log.warning("queue: may-start: %s", e)
             return "whether the factory is held can't be read"
+        # The checks took a while, and the lobby and the rooms go on meanwhile.
+        if held := self._queue_held():
+            return held
         item = items[0]
+        about = f"board item `{item.id}`: {item.summary}"
+        if (room := self._room_of(item)) is not None:
+            if room.state != "stopped":
+                return f"the room of item `{item.id}` was just started"
+            self._take_item(room, item)
+            room.state = "starting"
+            log.info("room %s: taken again for item %s", room.name, item.id)
+            await self._notice(LOBBY, f"Started `{room.name}` again for {about}")
+            await self._notice(room.name, f"Starting the session again for {about}")
+            self._spawn(self._start_session(room))
+            return None
         cmd = grammar.New(item.repo or OPERATIONS_REPO, item.issue, grammar.DEFAULT_HARNESS)
         try:
             room = await self._make_room(cmd, item)
@@ -963,7 +989,6 @@ class Daemon:
             self.store.save()
             await self._notice(LOBBY, f"Board item `{item.id}` is passed over. {e}")
             return f"item `{item.id}` is passed over"
-        about = f"board item `{item.id}`: {item.summary}"
         await self._notice(LOBBY, f"Started `{room.name}` for {about}")
         await self._notice(room.name, f"This room was made for {about}")
         self._spawn(self._start_session(room, introduce=True))
